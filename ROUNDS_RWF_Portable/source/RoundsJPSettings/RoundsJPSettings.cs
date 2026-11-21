@@ -334,8 +334,24 @@ namespace RoundsJPSettings
         {
             if (Time.unscaledTime < nextLobbyCheck) return lobbyOpenCached;
             nextLobbyCheck = Time.unscaledTime + 0.25f;
-            lobbyOpenCached = OnlineLobbyOpen() || LocalLobbyOpen();
+            lobbyOpenCached = OnlineLobbyOpen() || LocalLobbyOpen() || GameOverOpen();
             return lobbyOpenCached;
+        }
+
+        // 決着後の「続ける / リマッチ / 終了」を待っている間 (RWF.RoundEndHandler.waitingForHost)
+        private static Type endType;
+        private static bool endTypeSearched = false;
+        private static bool GameOverOpen()
+        {
+            if (!endTypeSearched)
+            {
+                endTypeSearched = true;
+                endType = AccessTools.TypeByName("RWF.RoundEndHandler");
+            }
+            if (endType == null) return false;
+            object inst = AccessTools.Field(endType, "instance").GetValue(null);
+            if (inst == null || (inst as UnityEngine.Object) == null) return false;
+            return (bool)AccessTools.Field(endType, "waitingForHost").GetValue(inst);
         }
 
         private static bool OnlineLobbyOpen()
@@ -993,6 +1009,66 @@ namespace RoundsJPSettings
             __instance.leftHandTarget.position += ___leftHandVel * dt;
             __instance.rightHandTarget.position += ___rightHandVel * dt;
             return false;
+        }
+    }
+
+    // =====================================================================
+    //  決着後の「続ける」
+    //  RWF は「続ける」で勝利までのラウンド数を +2 するだけで、ゲームの開始処理を通らない。
+    //  決着画面のルールパネルで変えた値を使うため、
+    //    - 勝利までのラウンド数: 今の値 + パネルの値 (もう1試合分続ける)
+    //    - ラウンド勝利のポイント数: パネルの値
+    //  にする。カードの枚数・候補の数・開始サイドは次のピック/ラウンドからそのまま効く。
+    //  「リマッチ」はゲームの開始処理 (GameStart) を通るので、そこで普通に反映される。
+    //  この RPC は全員で走り、値はホストから同期済みのものを使う。
+    // =====================================================================
+    [HarmonyPatch]
+    internal class RoundEndHandler_Continue_Patch
+    {
+        private static bool Prepare()
+        {
+            return TargetMethod() != null;
+        }
+
+        private static System.Reflection.MethodBase TargetMethod()
+        {
+            Type t = AccessTools.TypeByName("RWF.RoundEndHandler");
+            return t == null ? null : AccessTools.Method(t, "Continue");
+        }
+
+        private static void Prefix(out int __state)
+        {
+            __state = -1;
+            try
+            {
+                IGameModeHandler gm = GameModeManager.CurrentHandler;
+                if (gm != null && gm.Settings != null && gm.Settings.ContainsKey("roundsToWinGame"))
+                {
+                    __state = (int)gm.Settings["roundsToWinGame"];
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static void Postfix(int __state)
+        {
+            try
+            {
+                IGameModeHandler gm = GameModeManager.CurrentHandler;
+                if (gm == null || gm.Settings == null) return;
+                if (__state > 0 && gm.Settings.ContainsKey("roundsToWinGame"))
+                {
+                    gm.ChangeSetting("roundsToWinGame", __state + Plugin.rounds);
+                }
+                if (gm.Settings.ContainsKey("pointsToWinRound"))
+                {
+                    gm.ChangeSetting("pointsToWinRound", Plugin.points);
+                }
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogError("[RoundsJPSettings] 「続ける」の設定反映に失敗: " + e);
+            }
         }
     }
 
