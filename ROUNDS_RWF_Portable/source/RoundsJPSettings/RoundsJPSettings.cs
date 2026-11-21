@@ -93,6 +93,7 @@ namespace RoundsJPSettings
         private void Update()
         {
             JP.RetryPending();
+            JP.FallbackTick();
             MainMenuOrder.Fix();
             LobbyPanel.Tick();
         }
@@ -1417,6 +1418,124 @@ namespace RoundsJPSettings
             {
                 pending.Clear();
                 UnityEngine.Debug.LogError("[RoundsJPSettings] フォント調整に失敗: " + e);
+            }
+        }
+
+        // ---------- 英字フォントの代わりのフォント ----------
+        // 英字用フォント (Gravity など) の部品に、訳していない日本語が入ることがある。
+        //   - ゲーム本体の日本語表示が英字フォントの部品に入る (オンラインの「招待」「戻る」など)
+        //   - 日本語のプレイヤー名
+        // 英字フォントには日本語の字がないので □ になる。
+        // そこで英字フォントの代わりのフォント (fallback) に、
+        //   1) ゲームの日本語フォント (見た目をそろえるため先に使う)
+        //   2) OS の日本語フォント (部分フォントにない漢字用。プレイヤー名など)
+        // を足す。日本語フォント自身には足さない (訳語の「出せる字か」の判定が変わらないように)。
+        private static TMP_FontAsset osFont = null;
+        private static bool osFontTried = false;
+        private static readonly HashSet<int> patchedFonts = new HashSet<int>();
+        private static float nextFallbackTime = 0f;
+        private static bool fallbackBroken = false;
+
+        private static readonly string[] osFontNames = {
+            "YuGothM", "YuGothR", "meiryo", "msgothic", "BIZ-UDGothicR", "UDDigiKyokashoN-R",
+            "NotoSansCJK-Regular", "NotoSansCJKjp-Regular", "NotoSansJP-Regular", "NotoSansCJK", "NotoSansJP",
+            "SourceHanSans", "ipaexg", "ipag", "TakaoPGothic", "VL-PGothic", "VL-Gothic", "DroidSansFallback", "wqy-zenhei"
+        };
+
+        private static List<string> OsFontPaths()
+        {
+            List<string> paths = new List<string>();
+            try { paths.AddRange(Font.GetPathsToOSFonts()); } catch (Exception) { }
+            // Proton (Wine) では Linux 側のフォントが Z: から見える
+            string[] linuxDirs = { @"Z:\usr\share\fonts", @"Z:\usr\local\share\fonts" };
+            foreach (string d in linuxDirs)
+            {
+                try
+                {
+                    if (System.IO.Directory.Exists(d))
+                    {
+                        paths.AddRange(System.IO.Directory.GetFiles(d, "*.tt?", System.IO.SearchOption.AllDirectories));
+                        paths.AddRange(System.IO.Directory.GetFiles(d, "*.otf", System.IO.SearchOption.AllDirectories));
+                    }
+                }
+                catch (Exception) { }
+            }
+            return paths;
+        }
+
+        private static TMP_FontAsset LoadOsFont()
+        {
+            List<string> paths = OsFontPaths();
+            foreach (string want in osFontNames)
+            {
+                foreach (string p in paths)
+                {
+                    string file = System.IO.Path.GetFileNameWithoutExtension(p);
+                    if (file.IndexOf(want, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    try
+                    {
+                        Font f = new Font(p); // フルパスを渡すとファイルから読み込む
+                        TMP_FontAsset a = TMP_FontAsset.CreateFontAsset(f);
+                        if (a != null && FontHas(a, '漢') && FontHas(a, 'ン'))
+                        {
+                            a.name = "RoundsJPSettings OS JP (" + file + ")";
+                            UnityEngine.Object.DontDestroyOnLoad(a);
+                            UnityEngine.Debug.Log("[RoundsJPSettings] OS の日本語フォントを読み込みました: " + p);
+                            return a;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogWarning("[RoundsJPSettings] フォントを読み込めません: " + p + " (" + e.Message + ")");
+                    }
+                }
+            }
+            UnityEngine.Debug.LogWarning("[RoundsJPSettings] OS の日本語フォントが見つかりません (ゲームの日本語フォントにない漢字は □ のまま)");
+            return null;
+        }
+
+        private static void AddFallback(TMP_FontAsset font, TMP_FontAsset fallback)
+        {
+            if (fallback == null || font == fallback) return;
+            if (font.fallbackFontAssetTable == null) font.fallbackFontAssetTable = new List<TMP_FontAsset>();
+            if (!font.fallbackFontAssetTable.Contains(fallback)) font.fallbackFontAssetTable.Add(fallback);
+        }
+
+        // Plugin.Update から呼ぶ。読み込まれた英字フォントに代わりのフォントを足す
+        internal static void FallbackTick()
+        {
+            if (fallbackBroken || japaneseFont == null || Time.unscaledTime < nextFallbackTime) return;
+            nextFallbackTime = Time.unscaledTime + 2f;
+            try
+            {
+                if (!osFontTried)
+                {
+                    osFontTried = true;
+                    osFont = LoadOsFont();
+                }
+                bool changed = false;
+                foreach (TMP_FontAsset f in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
+                {
+                    if (f == null || f == japaneseFont || f == osFont) continue;
+                    if (!patchedFonts.Add(f.GetInstanceID())) continue;
+                    if (f.name.IndexOf("JP", StringComparison.OrdinalIgnoreCase) >= 0) continue; // 日本語フォントには足さない
+                    AddFallback(f, japaneseFont);
+                    AddFallback(f, osFont);
+                    changed = true;
+                }
+                if (changed)
+                {
+                    // すでに □ で出ている文字を描き直す
+                    foreach (TMP_Text t in UnityEngine.Object.FindObjectsOfType<TMP_Text>())
+                    {
+                        if (t != null && HasJapanese(t.text)) t.ForceMeshUpdate();
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                fallbackBroken = true;
+                UnityEngine.Debug.LogError("[RoundsJPSettings] 代わりのフォントの設定に失敗: " + e);
             }
         }
     }

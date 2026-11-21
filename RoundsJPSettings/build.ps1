@@ -17,7 +17,7 @@ $refs = @(
     "$managed\mscorlib.dll", "$managed\System.dll", "$managed\System.Core.dll", "$managed\netstandard.dll",
     "$managed\Assembly-CSharp.dll", "$managed\UnityEngine.dll", "$managed\UnityEngine.CoreModule.dll",
     "$managed\UnityEngine.UI.dll", "$managed\UnityEngine.UIModule.dll", "$managed\UnityEngine.TextRenderingModule.dll",
-    "$managed\Unity.TextMeshPro.dll", "$managed\PhotonUnityNetworking.dll", "$managed\PhotonRealtime.dll", "$managed\Photon3Unity3D.dll",
+    "$managed\Unity.TextMeshPro.dll", "$managed\UnityEngine.TextCoreFontEngineModule.dll","$managed\PhotonUnityNetworking.dll", "$managed\PhotonRealtime.dll", "$managed\Photon3Unity3D.dll",
     "$bep\core\BepInEx.dll", "$bep\core\0Harmony.dll",
     "$bep\plugins\UnboundLib\UnboundLib.dll"
 )
