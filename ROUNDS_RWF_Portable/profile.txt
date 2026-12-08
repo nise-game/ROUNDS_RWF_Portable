@@ -1,0 +1,14 @@
+# RWF Portable の追加 mod プロファイル
+#
+# 有効にしたい mod のモジュール名（modules/ の中のフォルダ名）を 1 行に 1 つ書きます。
+# 行頭に # を付けるとその行は無視されます（無効化はこれで OK）。空行も無視されます。
+# 保存して play.bat / play.sh で起動すると、起動前に BepInEx/plugins へ反映されます。
+#
+# 例:
+#   Pykess-PlayerJumpPatch
+#   # Pykess-PlayerJumpPatch      ← 先頭に # を付けると無効
+#
+# 一緒に遊ぶ全員が同じ内容にしてください。起動時に表示される
+# 「Profile: xxxxxxxxxxxx (有効 N 個)」の 12 文字が全員同じなら同じ構成です。
+# コア（RoundsWithFriends / UnboundLib / MMHook / RoundsJPSettings）は常に有効で、ここには書きません。
+# 詳しくは PLATFORM.md を見てください。

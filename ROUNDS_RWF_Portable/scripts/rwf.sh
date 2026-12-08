@@ -82,6 +82,7 @@ EOF
     GAME="$(find_game_dir)" || die "ROUNDS のインストール先が見つかりません"
     same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" || die "先に install.sh を実行してください"
     STEAM="$(steam_cmd)" || die "steam コマンドが見つかりません"
+    if [ -f "$ROOT/tools/sync_modules.sh" ]; then bash "$ROOT/tools/sync_modules.sh" "$ROOT" || die "追加 mod の同期に失敗しました"; fi
     echo "mod 入り ROUNDS を起動します..."
     echo "(起動オプションに WINEDLLOVERRIDES=\"winhttp=n,b\" %command% が必要です。mod が効かないときは install.sh の表示を確認してください)"
     # shellcheck disable=SC2086

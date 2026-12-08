@@ -59,6 +59,8 @@ switch ($Action) {
             Write-Host '注意: このフォルダのパスに日本語などが含まれています。mod が読み込まれない場合は、英数字だけのパス (例: C:\Games\ROUNDS_RWF_Portable) に移してください。' -ForegroundColor Yellow
         }
         $steamExe = Join-Path (Get-SteamPath) 'steam.exe'
+        $syncScript = Join-Path $Root 'tools\sync_modules.ps1'
+        if (Test-Path -LiteralPath $syncScript) { & $syncScript -Root $Root }
         $launchArgs = "-applaunch $AppId --doorstop-enable true --doorstop-target `"$Preloader`""
         Write-Host 'mod 入り ROUNDS を起動します...'
         Start-Process -FilePath $steamExe -ArgumentList $launchArgs
