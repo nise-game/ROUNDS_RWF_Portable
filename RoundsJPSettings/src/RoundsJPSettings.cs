@@ -2,6 +2,7 @@
 //  - 1回のピックで取れるカード枚数 (Pick N Cards 相当)
 //  - 表示されるカード候補の枚数 (Draw N Cards 相当)
 //  - ラウンド取得に必要なポイント数 / 試合に勝つのに必要なラウンド数
+//  - 上の4つをチームごとに上書きする非対称ルール (詳しくは DESIGN.md)
 //  - RWF / UnboundLib の英語表示を日本語化
 //
 // Pick N Cards / Draw N Cards (Pykess, GPL-3.0, https://github.com/pdcook/PickNCards) の手法を参考にしています。
@@ -20,6 +21,7 @@ using HarmonyLib;
 using Photon.Pun;
 using TMPro;
 using UnboundLib;
+using UnboundLib.Extensions;
 using UnboundLib.GameModes;
 using UnboundLib.Networking;
 using UnboundLib.Utils.UI;
@@ -36,7 +38,7 @@ namespace RoundsJPSettings
     {
         public const string ModId = "local.rounds.jpsettings";
         public const string ModName = "RoundsJPSettings";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
 
         internal const int MaxPicks = 5;
         internal const int MaxDraws = 20;
@@ -60,6 +62,9 @@ namespace RoundsJPSettings
         internal static ConfigEntry<bool> LobbyPanelConfig;
         internal static ConfigEntry<bool> HideLinksConfig;
 
+        // チームごとの上書き (形式は TeamRules.Encode を参照)。空なら全チームが上の共通値を使う
+        internal static ConfigEntry<string> TeamOverridesConfig;
+
         private void Awake()
         {
             instance = this;
@@ -72,10 +77,13 @@ namespace RoundsJPSettings
             TranslateConfig = Config.Bind("Language", "TranslateToJapanese", true, "RWF / UnboundLib の英語表示を日本語にする");
             LobbyPanelConfig = Config.Bind("Lobby", "ShowRulesPanel", true, "ロビー (試合開始前) にルールパネルを出す。ホストはここで設定を変えられる");
             HideLinksConfig = Config.Bind("Lobby", "HideCommunityLinks", true, "UnboundLib が画面右下に出す Discord / Thunderstore のリンクを消す (変更は再起動後に反映)");
+            TeamOverridesConfig = Config.Bind("Game", "TeamOverrides", "", "チームごとの上書き。「チーム色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。- は共通値のまま (例 0:2,-,-,3;1:-,-,-,5)。ふつうはロビーのルールパネルで変える");
 
             LoadLocalValues();
 
-            new Harmony(ModId).PatchAll(typeof(Plugin).Assembly);
+            Harmony harmony = new Harmony(ModId);
+            harmony.PatchAll(typeof(Plugin).Assembly);
+            TeamRulesPatches.Apply(harmony);
         }
 
         private void Start()
@@ -94,7 +102,9 @@ namespace RoundsJPSettings
         {
             JP.RetryPending();
             JP.FallbackTick();
+            JP.ToggleMenuTick();
             MainMenuOrder.Fix();
+            TeamRules.Tick();
             LobbyPanel.Tick();
         }
 
@@ -110,6 +120,7 @@ namespace RoundsJPSettings
             points = Mathf.Clamp(PointsConfig.Value, 1, 10);
             rounds = Mathf.Clamp(RoundsConfig.Value, 1, 20);
             fixedSides = FixedSidesConfig.Value;
+            TeamRules.LoadFromConfig();
         }
 
         internal static bool IsHostOrOffline()
@@ -127,7 +138,10 @@ namespace RoundsJPSettings
         {
             if (PhotonNetwork.InRoom && !PhotonNetwork.OfflineMode && PhotonNetwork.IsMasterClient)
             {
+                // この RPC の引数は変えないこと (引数の数が違うと旧バージョンの人が受け取れない)。
+                // チームごとの値は長さが変わるので、ルームのプロパティに文字列で載せる (TeamRules.Publish)。
                 NetworkingManager.RPC_Others(typeof(Plugin), "SyncSettings", new object[] { picks, draws, points, rounds, fixedSides ? 1 : 0 });
+                TeamRules.Publish();
             }
         }
 
@@ -146,13 +160,17 @@ namespace RoundsJPSettings
         {
             if (gm != null && gm.Settings != null)
             {
+                // チームごとの上書きがあるときは、RWF には全チームの最大値を渡す
+                // (スコア表示の丸の数に使われる)。チームごとの判定は TeamRulesPatches で行う。
+                // 上書きがなければ最大値 = 共通値なので、従来と同じになる。
+                TeamRules.BeginMatch();
                 if (gm.Settings.ContainsKey("pointsToWinRound"))
                 {
-                    gm.ChangeSetting("pointsToWinRound", points);
+                    gm.ChangeSetting("pointsToWinRound", TeamRules.MaxPoints());
                 }
                 if (gm.Settings.ContainsKey("roundsToWinGame"))
                 {
-                    gm.ChangeSetting("roundsToWinGame", rounds);
+                    gm.ChangeSetting("roundsToWinGame", TeamRules.MaxRounds());
                 }
             }
             yield break;
@@ -165,6 +183,7 @@ namespace RoundsJPSettings
             Slider slider;
             MenuHandler.CreateText("RWF JP SETTINGS", menu, out tmp, 60);
             MenuHandler.CreateText("Online games use the host's settings", menu, out tmp, 25);
+            MenuHandler.CreateText("Team rules can be set in the lobby", menu, out tmp, 25);
             MenuHandler.CreateText(" ", menu, out tmp, 20);
 
             MenuHandler.CreateSlider("Cards to pick per round", menu, 30, 0f, MaxPicks, PicksConfig.Value, delegate (float v)
@@ -304,23 +323,45 @@ namespace RoundsJPSettings
     //  RWF のロビー (ローカル / オンライン共通の、キャラ選択・準備OK の画面) が開いている間、
     //  画面右上に今のルールを出す。ホストは ◀ ▶ で変えられ、変えたら全員に送って準備OKを解除する。
     //  ロビー画面の部品構成に依存しないよう、自分専用の Canvas に作る。
+    //
+    //  いちばん上の「対象のチーム」で、全チーム共通 → ロビーにいる各チーム、と切り替える。
+    //  共通を選んでいる間は共通値、チームを選んでいる間はそのチームだけの値が下の行に出る。
+    //  対象の切り替えは見るだけの操作なので、ホスト以外もできる (自分の画面だけが変わる)。
+    //  行の数はチーム数によらないので、チームが増えてもパネルの大きさは変わらない。
     // =====================================================================
     internal static class LobbyPanel
     {
         private class Row
         {
-            public string label;
             public Func<string> value;
             public Action<int> change; // -1 / +1
+            public Func<bool> canChange; // ボタンを出すか
             public TextMeshProUGUI valueText;
             public GameObject buttons;
             public string shown;
         }
 
+        private static readonly Color normalColor = Color.white;
+        private static readonly Color overrideColor = new Color(1f, 0.7f, 0.25f, 1f); // チームだけの値
+
+        private const float RowTop = 70f;
+        private const float RowHeight = 50f;
+
         private static GameObject canvasGo;
         private static TextMeshProUGUI hostNote;
+        private static TextMeshProUGUI teamNote;
+        private static string teamNoteShown = "";
+        private static TextMeshProUGUI resetLabel;
+        private static string resetShown = "";
+        private static GameObject resetGo;
         private static RectTransform panelRect;
         private static readonly List<Row> rows = new List<Row>();
+
+        // ロビーにいるチーム (チーム色の番号、小さい順)
+        private static List<int> teams = new List<int>();
+        private static float nextTeams = 0f;
+        // 選んでいるチーム。-1 = 全チーム共通
+        private static int selectedTeam = -1;
         private static Type roomType;
         private static bool roomTypeSearched = false;
         private static float nextSync = 0f;
@@ -376,6 +417,89 @@ namespace RoundsJPSettings
             return false;
         }
 
+        // ---------- 対象のチーム ----------
+        // ロビーでは TeamID はまだ決まっていない (RWF が試合開始時に色からランダムに割り当てる) ので、
+        // チームは色の番号 (colorID) で区別する。
+        private static void RefreshTeams()
+        {
+            if (Time.unscaledTime < nextTeams) return;
+            nextTeams = Time.unscaledTime + 0.25f;
+            try
+            {
+                List<int> found = new List<int>();
+                if (PhotonNetwork.InRoom && !PhotonNetwork.OfflineMode && OnlineLobbyOpen())
+                {
+                    object inst = AccessTools.Field(roomType, "instance").GetValue(null);
+                    IEnumerable characters = AccessTools.Property(roomType, "PrivateRoomCharacters").GetValue(inst, null) as IEnumerable;
+                    if (characters != null)
+                    {
+                        foreach (object c in characters)
+                        {
+                            if (c != null) found.Add((int)AccessTools.Field(c.GetType(), "colorID").GetValue(c));
+                        }
+                    }
+                }
+                else
+                {
+                    found = TeamRules.ColorsInGame();
+                }
+                teams = found.Distinct().OrderBy(c => c).ToList();
+            }
+            catch (Exception)
+            {
+                // 人が入った直後の数フレームは RWF 側の情報がそろっておらず例外になる。前の一覧のまま次を待つ
+            }
+        }
+
+        // 今このパネルが対象にしているチーム。選んだチームがいなくなったら共通に戻して見せる
+        private static int Target()
+        {
+            return TeamRules.Usable && teams.Contains(selectedTeam) ? selectedTeam : -1;
+        }
+
+        private static void CycleTarget(int d)
+        {
+            if (!TeamRules.Usable) return;
+            List<int> all = new List<int>();
+            all.Add(-1);
+            all.AddRange(teams);
+            int i = all.IndexOf(Target());
+            selectedTeam = all[(i + d + all.Count) % all.Count];
+        }
+
+        private static string RuleText(int rule)
+        {
+            int team = Target();
+            if (team >= 0)
+            {
+                return TeamRules.ForColor(team, rule) + (TeamRules.HasOverride(team, rule) ? "*" : "");
+            }
+            bool differs = TeamRules.Usable && teams.Any(c => TeamRules.HasOverride(c, rule));
+            return TeamRules.Common(rule) + (differs ? "*" : "");
+        }
+
+        private static void ChangeRule(int rule, int d)
+        {
+            int team = Target();
+            if (team >= 0)
+            {
+                TeamRules.SetOverride(team, rule, TeamRules.ForColor(team, rule) + d);
+                return;
+            }
+            ConfigEntry<int> entry = TeamRules.CommonConfig(rule);
+            entry.Value = Mathf.Clamp(entry.Value + d, TeamRules.Min[rule], TeamRules.Max[rule]);
+        }
+
+        // 1行の補足。上から順に優先する
+        private static string TeamNote()
+        {
+            if (!TeamRules.ModeAllowsTeams()) return "Team rules are off in this mode";
+            if (!TeamRules.Usable) return TeamRules.Blocked ? "Team rules are off: someone has an older mod version" : "";
+            int team = Target();
+            if (team >= 0) return TeamRules.HasAnyOverride(team) ? "* Set for this team only" : "";
+            return teams.Any(c => TeamRules.HasAnyOverride(c)) ? "* Some teams have their own value" : "";
+        }
+
         private static void UnreadyAll()
         {
             try
@@ -402,13 +526,20 @@ namespace RoundsJPSettings
 
                 bool host = Plugin.IsHostOrOffline();
                 if (host) Plugin.LoadLocalValues();
+                RefreshTeams();
                 foreach (Row r in rows)
                 {
                     string v = r.value();
-                    if (v != r.shown) { r.shown = v; r.valueText.text = v; }
-                    if (r.buttons.activeSelf != host) r.buttons.SetActive(host);
+                    if (v != r.shown)
+                    {
+                        r.shown = v;
+                        r.valueText.text = v;
+                        r.valueText.color = v.EndsWith("*", StringComparison.Ordinal) ? overrideColor : normalColor;
+                    }
+                    bool can = r.canChange();
+                    if (r.buttons.activeSelf != can) r.buttons.SetActive(can);
                 }
-                if (hostNote.gameObject.activeSelf == host) { hostNote.gameObject.SetActive(!host); panelRect.sizeDelta = new Vector2(620f, host ? 330f : 360f); }
+                LayoutFooter(host);
 
                 // ホストは2秒おきに全員へ送り直す (あとから入った人にも確実に届くように)
                 if (host && Time.unscaledTime > nextSync)
@@ -423,6 +554,40 @@ namespace RoundsJPSettings
                 if (canvasGo != null) canvasGo.SetActive(false);
                 UnityEngine.Debug.LogError("[RoundsJPSettings] ロビーのルールパネルを停止: " + e);
             }
+        }
+
+        // 行の下の「設定を消す」ボタンと補足。出すものだけを上から詰めて並べ、パネルの高さを合わせる
+        private static void LayoutFooter(bool host)
+        {
+            float y = RowTop + rows.Count * RowHeight;
+
+            int team = Target();
+            bool reset = host && TeamRules.Usable && (team >= 0 ? TeamRules.HasAnyOverride(team) : TeamRules.AnyOverride);
+            if (resetGo.activeSelf != reset) resetGo.SetActive(reset);
+            if (reset)
+            {
+                string label = team >= 0 ? "Reset this team's rules" : "Reset all team rules";
+                if (label != resetShown) { resetShown = label; resetLabel.text = label; }
+                y += RowHeight; // resetGo は行のすぐ下に固定
+            }
+
+            string note = TeamNote();
+            bool showNote = note.Length > 0;
+            if (teamNote.gameObject.activeSelf != showNote) teamNote.gameObject.SetActive(showNote);
+            if (showNote)
+            {
+                if (note != teamNoteShown) { teamNoteShown = note; teamNote.text = note; }
+                teamNote.rectTransform.anchoredPosition = new Vector2(20f, -y);
+                y += 32f;
+            }
+
+            if (hostNote.gameObject.activeSelf == host) hostNote.gameObject.SetActive(!host);
+            if (!host)
+            {
+                hostNote.rectTransform.anchoredPosition = new Vector2(20f, -y);
+                y += 32f;
+            }
+            panelRect.sizeDelta = new Vector2(620f, y + 10f);
         }
 
         private static void Changed()
@@ -487,29 +652,51 @@ namespace RoundsJPSettings
             TextMeshProUGUI t = MakeText(go.transform, label, Vector2.zero, new Vector2(44f, 40f), 30f, TextAlignmentOptions.Center, font);
         }
 
-        private static void AddRow(Transform panel, TMP_FontAsset latin, string label, Func<string> value, Action<int> change)
+        // 長い訳語がほかの部品に重ならないよう、枠に合わせて縮める
+        private static void Shrink(TextMeshProUGUI t, float max)
         {
-            float y = -70f - rows.Count * 50f;
+            t.enableAutoSizing = true;
+            t.fontSizeMin = 16f;
+            t.fontSizeMax = max;
+            t.overflowMode = TextOverflowModes.Ellipsis;
+        }
+
+        // ボタンをまとめて出し入れするための、大きさのない入れ物
+        private static GameObject MakeGroup(Transform panel, string name)
+        {
+            GameObject go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(panel, false);
+            RectTransform rt = go.GetComponent<RectTransform>();
+            rt.anchorMin = rt.anchorMax = new Vector2(0f, 1f);
+            rt.pivot = new Vector2(0f, 1f);
+            rt.anchoredPosition = Vector2.zero;
+            rt.sizeDelta = Vector2.zero;
+            return go;
+        }
+
+        // left = 「<」ボタンの x。値はそこから「>」(x = 555) までの間に出す
+        private static void AddRow(Transform panel, TMP_FontAsset latin, string label, float left, Func<string> value, Func<bool> canChange, Action<int> change)
+        {
+            float y = -RowTop - rows.Count * RowHeight;
             Row r = new Row();
-            r.label = label;
             r.value = value;
+            r.canChange = canChange;
             r.change = change;
-            TextMeshProUGUI lt = MakeText(panel, label, new Vector2(20f, y), new Vector2(400f, 40f), 26f, TextAlignmentOptions.MidlineLeft, latin);
-            lt.enableAutoSizing = true; // 長い訳語はボタンに重ならないよう縮める
-            lt.fontSizeMin = 16f;
-            lt.fontSizeMax = 26f;
-            lt.overflowMode = TextOverflowModes.Ellipsis;
-            r.valueText = MakeText(panel, "", new Vector2(475f, y), new Vector2(80f, 40f), 30f, TextAlignmentOptions.Center, latin);
-            r.buttons = new GameObject("Buttons", typeof(RectTransform));
-            r.buttons.transform.SetParent(panel, false);
-            RectTransform brt = r.buttons.GetComponent<RectTransform>();
-            brt.anchorMin = brt.anchorMax = new Vector2(0f, 1f);
-            brt.pivot = new Vector2(0f, 1f);
-            brt.anchoredPosition = Vector2.zero;
-            brt.sizeDelta = Vector2.zero;
-            MakeButton(r.buttons.transform, "<", new Vector2(430f, y), latin, delegate { r.change(-1); Changed(); });
-            MakeButton(r.buttons.transform, ">", new Vector2(555f, y), latin, delegate { r.change(+1); Changed(); });
+            TextMeshProUGUI lt = MakeText(panel, label, new Vector2(20f, y), new Vector2(left - 30f, 40f), 26f, TextAlignmentOptions.MidlineLeft, latin);
+            Shrink(lt, 26f);
+            float valueX = left + 45f;
+            r.valueText = MakeText(panel, "", new Vector2(valueX, y), new Vector2(555f - valueX, 40f), 30f, TextAlignmentOptions.Center, latin);
+            r.buttons = MakeGroup(panel, "Buttons");
+            MakeButton(r.buttons.transform, "<", new Vector2(left, y), latin, delegate { r.change(-1); });
+            MakeButton(r.buttons.transform, ">", new Vector2(555f, y), latin, delegate { r.change(+1); });
             rows.Add(r);
+        }
+
+        private static void AddRuleRow(Transform panel, TMP_FontAsset latin, string label, int rule)
+        {
+            AddRow(panel, latin, label, 430f, delegate { return RuleText(rule); },
+                delegate { return Plugin.IsHostOrOffline(); },
+                delegate (int d) { ChangeRule(rule, d); Changed(); });
         }
 
         private static void Build()
@@ -541,18 +728,723 @@ namespace RoundsJPSettings
             Transform panel = panelGo.transform;
 
             MakeText(panel, "RULES", new Vector2(20f, -14f), new Vector2(300f, 46f), 34f, TextAlignmentOptions.MidlineLeft, latin);
-            hostNote = MakeText(panel, "Only the host can change these", new Vector2(20f, -318f), new Vector2(580f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
+            hostNote = MakeText(panel, "Only the host can change these", new Vector2(20f, -RowTop), new Vector2(580f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
+            teamNote = MakeText(panel, "", new Vector2(20f, -RowTop), new Vector2(580f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
+            Shrink(teamNote, 20f);
 
-            AddRow(panel, latin, "Cards to pick per round", delegate { return Plugin.picks.ToString(); },
-                delegate (int d) { Plugin.PicksConfig.Value = Mathf.Clamp(Plugin.PicksConfig.Value + d, 0, Plugin.MaxPicks); });
-            AddRow(panel, latin, "Cards to choose from", delegate { return Plugin.draws.ToString(); },
-                delegate (int d) { Plugin.DrawsConfig.Value = Mathf.Clamp(Plugin.DrawsConfig.Value + d, 1, Plugin.MaxDraws); });
-            AddRow(panel, latin, "Points to win a round", delegate { return Plugin.points.ToString(); },
-                delegate (int d) { Plugin.PointsConfig.Value = Mathf.Clamp(Plugin.PointsConfig.Value + d, 1, 10); });
-            AddRow(panel, latin, "Rounds to win the game", delegate { return Plugin.rounds.ToString(); },
-                delegate (int d) { Plugin.RoundsConfig.Value = Mathf.Clamp(Plugin.RoundsConfig.Value + d, 1, 20); });
-            AddRow(panel, latin, "Fixed starting sides", delegate { return Plugin.fixedSides ? "ON" : "OFF"; },
-                delegate (int d) { Plugin.FixedSidesConfig.Value = !Plugin.FixedSidesConfig.Value; });
+            // 対象の切り替えは表示だけなので、ルールの変更 (Changed) としては扱わない
+            AddRow(panel, latin, "Applies to", 210f,
+                delegate { int t = Target(); return t >= 0 ? TeamRules.TeamName(t) : "All teams"; },
+                delegate { return TeamRules.Usable && teams.Count > 0; },
+                CycleTarget);
+            Shrink(rows[rows.Count - 1].valueText, 28f);
+
+            AddRuleRow(panel, latin, "Cards to pick per round", TeamRules.Picks);
+            AddRuleRow(panel, latin, "Cards to choose from", TeamRules.Draws);
+            AddRuleRow(panel, latin, "Points to win a round", TeamRules.Points);
+            AddRuleRow(panel, latin, "Rounds to win the game", TeamRules.Rounds);
+            // 開始サイドは全チーム共通だけ。チームを選んでいる間は変えられないようにする
+            AddRow(panel, latin, "Fixed starting sides", 430f, delegate { return Plugin.fixedSides ? "ON" : "OFF"; },
+                delegate { return Plugin.IsHostOrOffline() && Target() < 0; },
+                delegate (int d) { Plugin.FixedSidesConfig.Value = !Plugin.FixedSidesConfig.Value; Changed(); });
+
+            float y = -RowTop - rows.Count * RowHeight;
+            resetGo = MakeGroup(panel, "Reset");
+            resetLabel = MakeText(resetGo.transform, "", new Vector2(20f, y), new Vector2(520f, 40f), 24f, TextAlignmentOptions.MidlineLeft, latin);
+            Shrink(resetLabel, 24f);
+            MakeButton(resetGo.transform, "X", new Vector2(555f, y), latin, delegate { TeamRules.ClearOverrides(Target()); Changed(); });
+        }
+    }
+
+    // =====================================================================
+    //  チームごとのルール (非対称ルール)
+    //
+    //  共通値 (Plugin.picks など) が既定で、チームごとに上書きがあればそちらを使う。
+    //
+    //  チームの区別には TeamID ではなくチームの色 (colorID) を使う。
+    //  RWF は試合開始のたびに TeamID を色からランダムな順で割り当てるので、TeamID で覚えると
+    //  ロビーで設定したのと違うチームに効いてしまう。色はロビーでも試合中も変わらない。
+    //  上書きは Dictionary で持つので、チーム数に上限はない。
+    //
+    //  オンラインではホストの上書きを文字列にしてルームのプロパティに載せ、全員がそれを読む。
+    //  対応版でない人が1人でもいると勝敗判定がずれて試合が止まるので、全員が対応版のときだけ有効にする。
+    // =====================================================================
+    internal static class TeamRules
+    {
+        internal const int Picks = 0;
+        internal const int Draws = 1;
+        internal const int Points = 2;
+        internal const int Rounds = 3;
+        private const int RuleCount = 4;
+        private const int Inherit = -1; // 共通値のまま
+
+        internal static readonly int[] Min = { 0, 1, 1, 1 };
+        internal static readonly int[] Max = { Plugin.MaxPicks, Plugin.MaxDraws, 10, 20 };
+
+        private const string RoomKey = "RoundsJPSettings.TeamOverrides"; // ルーム: 上書きの文字列
+        private const string PlayerKey = "RoundsJPSettings.TeamRules";   // 各プレイヤー: 対応版の印
+
+        // 今有効な上書き。色の番号 → ルールごとの値 (Inherit = 共通値)
+        private static Dictionary<int, int[]> current = new Dictionary<int, int[]>();
+        private static string currentText = "";
+
+        // ---------- 参照 ----------
+        internal static int Common(int rule)
+        {
+            switch (rule)
+            {
+                case Picks: return Plugin.picks;
+                case Draws: return Plugin.draws;
+                case Points: return Plugin.points;
+                default: return Plugin.rounds;
+            }
+        }
+
+        internal static ConfigEntry<int> CommonConfig(int rule)
+        {
+            switch (rule)
+            {
+                case Picks: return Plugin.PicksConfig;
+                case Draws: return Plugin.DrawsConfig;
+                case Points: return Plugin.PointsConfig;
+                default: return Plugin.RoundsConfig;
+            }
+        }
+
+        // 全員別チームのモード (デスマッチ) では使わない
+        internal static bool ModeAllowsTeams()
+        {
+            IGameModeHandler gm = GameModeManager.CurrentHandler;
+            return gm != null && gm.AllowTeams;
+        }
+
+        // 対応版でない人がいるので止めている。
+        // 入ったばかりの人の印は少し遅れて届くので、3秒続いたときだけ「旧バージョンの人がいる」とみなす
+        internal static bool Blocked
+        {
+            get { return Online() && !everyoneSupports && unsupportedSince >= 0f && Time.unscaledTime - unsupportedSince > 3f; }
+        }
+
+        internal static bool Usable
+        {
+            get { return ModeAllowsTeams() && (!Online() || everyoneSupports); }
+        }
+
+        // 判定のパッチが当たらなかったルールは、共通値のまま使う
+        private static bool RuleAvailable(int rule)
+        {
+            if (rule == Rounds) return TeamRulesPatches.RoundsReady;
+            if (rule == Points) return TeamRulesPatches.PointsReady;
+            return true;
+        }
+
+        internal static bool HasOverride(int color, int rule)
+        {
+            int[] values;
+            return color >= 0 && RuleAvailable(rule) && current.TryGetValue(color, out values) && values[rule] != Inherit;
+        }
+
+        internal static bool HasAnyOverride(int color)
+        {
+            for (int rule = 0; rule < RuleCount; rule++)
+            {
+                if (HasOverride(color, rule)) return true;
+            }
+            return false;
+        }
+
+        internal static bool AnyOverride
+        {
+            get { return current.Count > 0; }
+        }
+
+        internal static int ForColor(int color, int rule)
+        {
+            return HasOverride(color, rule) && ModeAllowsTeams() ? current[color][rule] : Common(rule);
+        }
+
+        internal static int ForPlayer(int playerID, int rule)
+        {
+            if (current.Count == 0) return Common(rule);
+            try
+            {
+                foreach (Player p in PlayerManager.instance.players)
+                {
+                    if (p != null && p.PlayerID == playerID) return ForColor(p.colorID(), rule);
+                }
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogError("[RoundsJPSettings] チームごとの値を調べられません (共通値を使います): " + e);
+            }
+            return Common(rule);
+        }
+
+        // 試合にいるチームの色
+        internal static List<int> ColorsInGame()
+        {
+            List<int> colors = new List<int>();
+            if (PlayerManager.instance == null || PlayerManager.instance.players == null) return colors;
+            foreach (Player p in PlayerManager.instance.players)
+            {
+                if (p == null) continue;
+                int c = p.colorID();
+                if (!colors.Contains(c)) colors.Add(c);
+            }
+            return colors;
+        }
+
+        private static int ColorOfTeam(int teamID)
+        {
+            foreach (Player p in PlayerManager.instance.players)
+            {
+                if (p != null && p.TeamID == teamID) return p.colorID();
+            }
+            return -1;
+        }
+
+        // "Team Orange" の形。日本語辞書で「チーム オレンジ」になる
+        internal static string TeamName(int color)
+        {
+            try
+            {
+                string name = UnboundLib.Utils.ExtraPlayerSkins.GetTeamColorName(color);
+                if (!string.IsNullOrEmpty(name)) return "Team " + name;
+            }
+            catch (Exception) { }
+            return "Team " + (color + 1);
+        }
+
+        // ---------- 文字列との変換 ----------
+        // 「色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。- は共通値のまま。
+        // 例: 0:2,-,-,3;1:-,-,-,5
+        private static string Encode(Dictionary<int, int[]> data)
+        {
+            List<string> entries = new List<string>();
+            foreach (int color in data.Keys.OrderBy(c => c))
+            {
+                int[] values = data[color];
+                if (values.All(v => v == Inherit)) continue;
+                entries.Add(color + ":" + string.Join(",", values.Select(v => v == Inherit ? "-" : v.ToString()).ToArray()));
+            }
+            return string.Join(";", entries.ToArray());
+        }
+
+        // 読めない部分は飛ばす。項目が足りなければ共通値、知らない項目が後ろにあれば無視する
+        private static Dictionary<int, int[]> Decode(string text)
+        {
+            Dictionary<int, int[]> data = new Dictionary<int, int[]>();
+            if (string.IsNullOrEmpty(text)) return data;
+            foreach (string entry in text.Split(';'))
+            {
+                string[] pair = entry.Split(':');
+                int color;
+                if (pair.Length != 2 || !int.TryParse(pair[0].Trim(), out color) || color < 0) continue;
+                string[] parts = pair[1].Split(',');
+                int[] values = new int[RuleCount];
+                for (int rule = 0; rule < RuleCount; rule++)
+                {
+                    int v;
+                    values[rule] = rule < parts.Length && int.TryParse(parts[rule].Trim(), out v) && v >= 0
+                        ? Mathf.Clamp(v, Min[rule], Max[rule]) : Inherit;
+                }
+                if (values.Any(v => v != Inherit)) data[color] = values;
+            }
+            return data;
+        }
+
+        private static void SetCurrent(string text)
+        {
+            if (text == null) text = "";
+            if (text == currentText) return;
+            current = Decode(text);
+            currentText = text;
+        }
+
+        // ---------- 変更 (ホスト / オフライン) ----------
+        internal static void SetOverride(int color, int rule, int value)
+        {
+            if (!RuleAvailable(rule)) return;
+            Dictionary<int, int[]> data = Decode(Plugin.TeamOverridesConfig.Value);
+            int[] values;
+            if (!data.TryGetValue(color, out values))
+            {
+                values = new int[] { Inherit, Inherit, Inherit, Inherit };
+                data[color] = values;
+            }
+            value = Mathf.Clamp(value, Min[rule], Max[rule]);
+            // 共通値と同じに戻したら上書きをやめる (あとで共通値を変えたときについてくる)
+            values[rule] = value == Common(rule) ? Inherit : value;
+            Plugin.TeamOverridesConfig.Value = Encode(data);
+        }
+
+        // color = -1 なら全チーム分
+        internal static void ClearOverrides(int color)
+        {
+            Dictionary<int, int[]> data = Decode(Plugin.TeamOverridesConfig.Value);
+            if (color < 0) data.Clear();
+            else data.Remove(color);
+            Plugin.TeamOverridesConfig.Value = Encode(data);
+        }
+
+        // ホスト / オフラインのときだけ Plugin.LoadLocalValues から呼ばれる
+        internal static void LoadFromConfig()
+        {
+            string before = currentText;
+            SetCurrent(Online() && !everyoneSupports ? "" : Plugin.TeamOverridesConfig.Value);
+            // 自分で使う値と配った値がずれている時間を作らないよう、変わったらすぐ配る
+            if (currentText != before) Publish();
+        }
+
+        // ---------- 同期 ----------
+        // 上書きは RPC ではなくルームのプロパティで配る。
+        //   - 長さが変わってもよい
+        //   - あとから入った人にも Photon が自動で届ける
+        //   - 旧バージョンは知らないプロパティを無視するだけで、知らない RPC を受けてエラーになることがない
+        // Photon の Hashtable の DLL を参照に足さなくて済むよう、リフレクションで触る。
+        private static bool everyoneSupports = false;
+        private static float unsupportedSince = -1f; // 全員が対応版でない状態が始まった時刻 (-1 = そうでない)
+        private static float nextTick = 0f;
+        private static bool syncErrorLogged = false;
+
+        private static bool Online()
+        {
+            return PhotonNetwork.InRoom && !PhotonNetwork.OfflineMode;
+        }
+
+        private static object GetProperty(object owner, string key)
+        {
+            IDictionary props = AccessTools.Property(owner.GetType(), "CustomProperties").GetValue(owner, null) as IDictionary;
+            return props != null && props.Contains(key) ? props[key] : null;
+        }
+
+        private static void SetProperty(object owner, string key, object value)
+        {
+            System.Reflection.MethodInfo set = AccessTools.Method(owner.GetType(), "SetCustomProperties");
+            System.Reflection.ParameterInfo[] ps = set.GetParameters();
+            IDictionary props = (IDictionary)Activator.CreateInstance(ps[0].ParameterType);
+            props[key] = value;
+            object[] args = new object[ps.Length]; // 2つ目以降 (期待値など) は省略時と同じ null
+            args[0] = props;
+            set.Invoke(owner, args);
+        }
+
+        private static void SyncFailed(Exception e)
+        {
+            everyoneSupports = false;
+            if (syncErrorLogged) return;
+            syncErrorLogged = true;
+            UnityEngine.Debug.LogError("[RoundsJPSettings] チームごとの設定を同期できません (共通値を使います): " + e);
+        }
+
+        // Plugin.Update から呼ぶ
+        internal static void Tick()
+        {
+            if (Time.unscaledTime < nextTick) return;
+            nextTick = Time.unscaledTime + 0.5f;
+            if (!Online())
+            {
+                everyoneSupports = false; // 次の部屋で確かめ直す
+                unsupportedSince = -1f;
+                LoadFromConfig();
+                return;
+            }
+            try
+            {
+                object me = PhotonNetwork.LocalPlayer;
+                // 判定のパッチに失敗していたら名乗らない (自分だけ違うルールで判定してしまうため)
+                if (TeamRulesPatches.RoundsReady && TeamRulesPatches.PointsReady && GetProperty(me, PlayerKey) == null)
+                {
+                    SetProperty(me, PlayerKey, 1);
+                }
+
+                bool all = true;
+                foreach (object p in PhotonNetwork.PlayerList)
+                {
+                    if (GetProperty(p, PlayerKey) == null) { all = false; break; }
+                }
+                everyoneSupports = all;
+            }
+            catch (Exception e)
+            {
+                SyncFailed(e);
+            }
+            if (everyoneSupports) unsupportedSince = -1f;
+            else if (unsupportedSince < 0f) unsupportedSince = Time.unscaledTime;
+
+            if (PhotonNetwork.IsMasterClient)
+            {
+                LoadFromConfig();
+                Publish();
+            }
+            else
+            {
+                ReadFromRoom();
+            }
+        }
+
+        // ホスト: 今の上書きをルームに載せる (もう同じものが載っていれば何もしない)
+        internal static void Publish()
+        {
+            if (!Online() || !PhotonNetwork.IsMasterClient) return;
+            try
+            {
+                object room = PhotonNetwork.CurrentRoom;
+                string published = GetProperty(room, RoomKey) as string;
+                if ((published ?? "") != currentText) SetProperty(room, RoomKey, currentText);
+            }
+            catch (Exception e)
+            {
+                SyncFailed(e);
+            }
+        }
+
+        // ホスト以外: ルームに載っている上書きを使う。載っていなければ (ホストが旧バージョンなど) 上書きなし
+        internal static void ReadFromRoom()
+        {
+            if (!Online() || PhotonNetwork.IsMasterClient) return;
+            try
+            {
+                SetCurrent(GetProperty(PhotonNetwork.CurrentRoom, RoomKey) as string);
+            }
+            catch (Exception e)
+            {
+                SetCurrent("");
+                SyncFailed(e);
+            }
+        }
+
+        // ---------- 試合中の目標 ----------
+        // ポイント数 / ラウンド数の目標は、試合開始と「続ける」の時点で決めて試合中は動かさない。
+        private class Targets
+        {
+            public int common;
+            public readonly Dictionary<int, int> byColor = new Dictionary<int, int>(); // common と違うチームだけ
+
+            public Targets(int common) { this.common = common; }
+
+            public int Get(int color)
+            {
+                int v;
+                return byColor.TryGetValue(color, out v) ? v : common;
+            }
+
+            public void Set(int color, int value)
+            {
+                if (value != common) byColor[color] = value;
+            }
+
+            // 試合にいるチームの目標の最大値。まだ誰もいなければ共通値
+            public int Highest()
+            {
+                if (byColor.Count == 0) return common;
+                List<int> colors = ColorsInGame();
+                return colors.Count == 0 ? common : colors.Max(c => Get(c));
+            }
+        }
+
+        private static Targets matchPoints = new Targets(2);
+        private static Targets matchRounds = new Targets(5);
+
+        internal static bool PointsDiffer { get { return matchPoints.byColor.Count > 0; } }
+        internal static bool RoundsDiffer { get { return matchRounds.byColor.Count > 0; } }
+
+        internal static int PointsTarget(int teamID) { return matchPoints.Get(ColorOfTeam(teamID)); }
+        internal static int RoundsTarget(int teamID) { return matchRounds.Get(ColorOfTeam(teamID)); }
+
+        internal static int MaxPoints() { return matchPoints.Highest(); }
+        internal static int MaxRounds() { return matchRounds.Highest(); }
+
+        private static Targets Build(int rule)
+        {
+            Targets t = new Targets(Common(rule));
+            foreach (int color in ColorsInGame()) t.Set(color, ForColor(color, rule));
+            return t;
+        }
+
+        internal static void BeginMatch()
+        {
+            try
+            {
+                ReadFromRoom();
+                matchPoints = Build(Points);
+                matchRounds = Build(Rounds);
+                if (PointsDiffer || RoundsDiffer)
+                {
+                    UnityEngine.Debug.Log("[RoundsJPSettings] チームごとのルールで開始: " + currentText);
+                }
+            }
+            catch (Exception e)
+            {
+                matchPoints = new Targets(Plugin.points);
+                matchRounds = new Targets(Plugin.rounds);
+                UnityEngine.Debug.LogError("[RoundsJPSettings] チームごとの目標を決められません (共通値を使います): " + e);
+            }
+        }
+
+        // 決着後の「続ける」。roundsBefore = それまでの roundsToWinGame
+        // 勝ったチームも新しい目標は必ず今のラウンド数より大きくなるので、すぐにまた決着することはない
+        internal static void ContinueMatch(int roundsBefore)
+        {
+            Targets old = matchRounds;
+            if (!RoundsDiffer) old = new Targets(roundsBefore);
+            try
+            {
+                ReadFromRoom();
+                matchPoints = Build(Points);
+                Targets next = new Targets(old.common + Plugin.rounds);
+                foreach (int color in ColorsInGame()) next.Set(color, old.Get(color) + ForColor(color, Rounds));
+                matchRounds = next;
+            }
+            catch (Exception e)
+            {
+                matchPoints = new Targets(Plugin.points);
+                matchRounds = new Targets(roundsBefore + Plugin.rounds);
+                UnityEngine.Debug.LogError("[RoundsJPSettings] 「続ける」のチームごとの目標を決められません (共通値を使います): " + e);
+            }
+        }
+    }
+
+    // =====================================================================
+    //  チームごとの勝敗判定 (RWF への割り込み)
+    //
+    //  RWF の判定は3か所。
+    //    1) RoundEndHandler.OnRoundEnd     … ラウンド終了時に勝者を探し、「続ける / リマッチ / 終了」を出す
+    //    2) RWFGameModeHandler.GetGameWinners … 1) のあとで念のため見る
+    //    3) RWFGameMode.RPCA_NextRound     … ポイントが貯まったらラウンド取得にする
+    //  1) と 3) に割り込む。2) はジェネリック型のメソッドで Harmony では安全に差し替えられないが、
+    //  RWF の roundsToWinGame には全チームの最大値を入れてあるので、そのままで矛盾しない
+    //  (最大値に届いたチームがいれば、必ず 1) で先に決着している)。
+    //
+    //  パッチに失敗したルールは RuleAvailable が false になり、全チーム共通値に戻る。
+    //  ほかの機能を巻き込まないよう、PatchAll ではなくここで1つずつ当てる。
+    // =====================================================================
+    internal static class TeamRulesPatches
+    {
+        internal static bool RoundsReady = false;
+        internal static bool PointsReady = false;
+
+        private static Type gameModeType;
+        private static System.Reflection.MethodInfo counterData;
+        private static readonly HashSet<string> loggedErrors = new HashSet<string>();
+
+        // 同じ所で毎フレーム失敗してもログがあふれないよう、場所ごとに1回だけ出す
+        private static void LogOnce(string where, Exception e)
+        {
+            if (loggedErrors.Add(where))
+            {
+                UnityEngine.Debug.LogError("[RoundsJPSettings] " + where + "に失敗: " + e);
+            }
+        }
+
+        private static HarmonyMethod Mine(string name)
+        {
+            return new HarmonyMethod(AccessTools.Method(typeof(TeamRulesPatches), name));
+        }
+
+        internal static void Apply(Harmony harmony)
+        {
+            Type endHandler = AccessTools.TypeByName("RWF.RoundEndHandler");
+            gameModeType = AccessTools.TypeByName("RWF.GameModes.RWFGameMode");
+            if (endHandler == null || gameModeType == null)
+            {
+                UnityEngine.Debug.Log("[RoundsJPSettings] RWF がないので、ポイント数 / ラウンド数のチームごとの設定は使いません");
+                return;
+            }
+
+            try
+            {
+                System.Reflection.MethodBase check = FindWinnerCheck(endHandler);
+                if (check == null) throw new MissingMethodException("RoundEndHandler.OnRoundEnd の勝者判定が見つかりません");
+                harmony.Patch(check, Mine("WinnerCheck_Prefix"));
+                RoundsReady = true;
+            }
+            catch (Exception e) { LogOnce("ラウンド数のチームごとの判定の準備", e); }
+
+            try
+            {
+                System.Reflection.MethodBase nextRound = AccessTools.Method(gameModeType, "RPCA_NextRound");
+                if (nextRound == null) throw new MissingMethodException("RWFGameMode.RPCA_NextRound が見つかりません");
+                // 名前付き引数で渡す (HarmonyX には引数5個ちょうどの古い Patch があり、そちらを選ぶとビルドエラーになる)
+                harmony.Patch(nextRound, prefix: Mine("NextRound_Prefix"), finalizer: Mine("NextRound_Finalizer"));
+                PointsReady = true;
+            }
+            catch (Exception e) { LogOnce("ポイント数のチームごとの判定の準備", e); }
+
+            // ここから下は見た目だけ。失敗しても判定には影響しない
+            try
+            {
+                counterData = AccessTools.Method(AccessTools.TypeByName("RWF.RoundCounterExtensions"), "GetData");
+                HarmonyMethod post = Mine("RoundCounter_Postfix");
+                post.priority = Priority.Last; // RWF がチーム分の丸を並べたあとに直す
+                harmony.Patch(AccessTools.Method(typeof(RoundCounter), "ReDraw"), null, post);
+            }
+            catch (Exception e) { LogOnce("スコア表示の調整の準備", e); }
+
+            try
+            {
+                System.Reflection.MethodBase show = AccessTools.Method(AccessTools.TypeByName("RWF.PointVisualizerExtensions"), "DoShowPoints",
+                    new Type[] { typeof(PointVisualizer), typeof(Dictionary<int, int>), typeof(int[]) });
+                harmony.Patch(show, null, Mine("ShowPoints_Postfix"));
+            }
+            catch (Exception e) { LogOnce("ポイント表示の調整の準備", e); }
+        }
+
+        // OnRoundEnd の中のラムダ式「id => gm.GetTeamScore(id.Value).rounds >= maxRounds」を探す。
+        // コンパイラが付ける名前 (<OnRoundEnd>b__1 など) の番号には頼らず、int? を受けて bool を返すものを選ぶ
+        private static System.Reflection.MethodBase FindWinnerCheck(Type type)
+        {
+            const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static
+                | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+            foreach (System.Reflection.MethodInfo m in type.GetMethods(all))
+            {
+                if (m.Name.IndexOf("<OnRoundEnd>", StringComparison.Ordinal) < 0 || m.ReturnType != typeof(bool)) continue;
+                System.Reflection.ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length == 1 && ps[0].ParameterType == typeof(int?)) return m;
+            }
+            foreach (Type nested in type.GetNestedTypes(all))
+            {
+                System.Reflection.MethodBase found = FindWinnerCheck(nested);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        // ---------- ラウンド数 ----------
+        private static bool WinnerCheck_Prefix(int? __0, ref bool __result)
+        {
+            if (!TeamRules.RoundsDiffer || !__0.HasValue) return true;
+            try
+            {
+                int teamID = __0.Value;
+                __result = GameModeManager.CurrentHandler.GetTeamScore(teamID).rounds >= TeamRules.RoundsTarget(teamID);
+                return false;
+            }
+            catch (Exception e)
+            {
+                LogOnce("ラウンド数のチームごとの判定", e);
+                return true;
+            }
+        }
+
+        // ---------- ポイント数 ----------
+        // RPCA_NextRound は pointsToWinRound だけを見て「ポイント獲得」か「ラウンド獲得」かを決める。
+        // 処理の間だけ pointsToWinRound を、ポイントを取ったチームの目標に差し替える。
+        // __0 = ポイントを取ったチーム, __1 = それまでのポイント
+        private static void NextRound_Prefix(int[] __0, Dictionary<int, int> __1, out int __state)
+        {
+            __state = -1; // 差し替える前の値 (-1 = 差し替えていない)
+            if (!TeamRules.PointsDiffer || __0 == null || __0.Length == 0) return;
+            try
+            {
+                IGameModeHandler gm = GameModeManager.CurrentHandler;
+                if (gm == null || gm.Settings == null || !gm.Settings.ContainsKey("pointsToWinRound")) return;
+
+                // 二重に届いた分は RWF が捨てるので、こちらも何もしない
+                object inst = AccessTools.Field(gameModeType, "instance").GetValue(null);
+                if (inst == null || (bool)AccessTools.Field(gameModeType, "isTransitioning").GetValue(inst)) return;
+
+                int limit = TeamRules.PointsTarget(__0[0]);
+                if (__0.Any(t => TeamRules.PointsTarget(t) != limit))
+                {
+                    // 目標の違うチームが同時にポイントを取った (RWF 標準のモードでは起きない)。
+                    // 先に判定してから、1つの値で同じ結果になるように渡す
+                    List<int> notYet = __0.Where(t => __1[t] + 1 < TeamRules.PointsTarget(t)).ToList();
+                    if (notYet.Count == __0.Length)
+                    {
+                        limit = int.MaxValue; // 誰も届いていない
+                    }
+                    else
+                    {
+                        limit = 1;
+                        // 届いていないチームは +1 されても 0 になるようにして外す。
+                        // ラウンドが決まると全チームのポイントは 0 に戻るので、ここで変えても残らない
+                        foreach (int t in notYet) __1[t] = -1;
+                    }
+                }
+                __state = (int)gm.Settings["pointsToWinRound"];
+                gm.ChangeSetting("pointsToWinRound", limit);
+            }
+            catch (Exception e)
+            {
+                LogOnce("ポイント数のチームごとの判定", e);
+            }
+        }
+
+        // 途中で例外が出ても必ず元に戻す (例外はそのまま通す)
+        private static void NextRound_Finalizer(int __state)
+        {
+            if (__state < 0) return;
+            try
+            {
+                GameModeManager.CurrentHandler.ChangeSetting("pointsToWinRound", __state);
+            }
+            catch (Exception e)
+            {
+                LogOnce("ポイント数の設定の復元", e);
+            }
+        }
+
+        // ---------- 表示 ----------
+        private static bool counterTouched = false;
+
+        // 画面左上のスコア。RWF は全チームに最大値ぶんの丸を並べるので、
+        // そのチームの目標より先の丸を隠し、ポイントの溜まり具合もチームの目標で塗り直す
+        private static void RoundCounter_Postfix(RoundCounter __instance)
+        {
+            if (!TeamRules.RoundsDiffer && !TeamRules.PointsDiffer && !counterTouched) return;
+            try
+            {
+                object data = counterData.Invoke(null, new object[] { __instance });
+                Dictionary<int, int> points = AccessTools.Field(data.GetType(), "teamPoints").GetValue(data) as Dictionary<int, int>;
+                Dictionary<int, int> rounds = AccessTools.Field(data.GetType(), "teamRounds").GetValue(data) as Dictionary<int, int>;
+                if (points == null || rounds == null) return;
+                counterTouched = true; // 隠した丸を次の試合で元に戻すため、以後は毎回通す
+
+                Transform parent = __instance.p1Parent.parent;
+                foreach (int team in points.Keys)
+                {
+                    if (!rounds.ContainsKey(team) || team + 1 >= parent.childCount) continue;
+                    Transform row = parent.GetChild(team + 1); // RWF の GetPointPos と同じ並び
+                    int target = TeamRules.RoundsTarget(team);
+                    for (int j = 0; j < row.childCount; j++)
+                    {
+                        Image img = row.GetChild(j).GetComponentInChildren<Image>();
+                        if (img == null) continue;
+                        img.enabled = j < target || j < rounds[team]; // 消さずに隠すだけ (丸の並びと数は RWF が使う)
+                        if (j == rounds[team] && points[team] > 0)
+                        {
+                            img.fillAmount = (float)points[team] / TeamRules.PointsTarget(team);
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                LogOnce("スコア表示の調整", e);
+            }
+        }
+
+        // ポイント獲得の演出。円の塗り具合をチームの目標に合わせる
+        // __0 = PointVisualizer, __1 = ポイント, __2 = ポイントを取ったチーム
+        private static void ShowPoints_Postfix(PointVisualizer __0, Dictionary<int, int> __1, int[] __2)
+        {
+            if (!TeamRules.PointsDiffer) return;
+            try
+            {
+                Transform balls = __0.transform.GetChild(1);
+                foreach (KeyValuePair<int, int> kv in __1)
+                {
+                    if (kv.Key >= balls.childCount) continue;
+                    Image fill = balls.GetChild(kv.Key).Find("Fill").GetComponent<Image>();
+                    // ラウンドを取った直後はポイントが 0 に戻っているので、満タンで見せる (RWF と同じ)
+                    fill.fillAmount = kv.Value == 0 && __2.Contains(kv.Key) ? 1f : (float)kv.Value / TeamRules.PointsTarget(kv.Key);
+                }
+            }
+            catch (Exception e)
+            {
+                LogOnce("ポイント表示の調整", e);
+            }
         }
     }
 
@@ -651,7 +1543,21 @@ namespace RoundsJPSettings
 
         internal static IEnumerator ExtraPicks(IGameModeHandler gm)
         {
-            if (extraPicksInProgress || Plugin.picks <= 1 || playerIDsToPick.Count < 1)
+            if (extraPicksInProgress || playerIDsToPick.Count < 1)
+            {
+                yield break;
+            }
+
+            // 追加で引く回数はチームごとに違うことがある。途中で設定が変わってもずれないよう最初に決める
+            List<int> extraCounts = new List<int>();
+            int maxExtra = 0;
+            foreach (int id in playerIDsToPick)
+            {
+                int extra = TeamRules.ForPlayer(id, TeamRules.Picks) - 1;
+                extraCounts.Add(extra);
+                maxExtra = Math.Max(maxExtra, extra);
+            }
+            if (maxExtra < 1)
             {
                 yield break;
             }
@@ -660,11 +1566,12 @@ namespace RoundsJPSettings
             extraPicksInProgress = true;
             yield return Plugin.instance.WaitForSyncUp();
 
-            for (int n = 0; n < Plugin.picks - 1; n++)
+            for (int n = 0; n < maxExtra; n++)
             {
                 yield return Plugin.instance.WaitForSyncUp();
                 for (int i = 0; i < playerIDsToPick.Count; i++)
                 {
+                    if (n >= extraCounts[i]) continue; // このチームはもう引き終わった
                     yield return Plugin.instance.WaitForSyncUp();
                     int playerID = playerIDsToPick[i];
                     yield return GameModeManager.TriggerHook(GameModeHooks.HookPlayerPickStart);
@@ -685,9 +1592,10 @@ namespace RoundsJPSettings
     [HarmonyPriority(Priority.First)]
     internal class CardChoiceVisuals_Show_Patch
     {
-        private static bool Prefix()
+        // __0 = 引く人のプレイヤー番号
+        private static bool Prefix(int __0)
         {
-            return Plugin.picks != 0;
+            return TeamRules.ForPlayer(__0, TeamRules.Picks) != 0;
         }
     }
 
@@ -695,9 +1603,10 @@ namespace RoundsJPSettings
     [HarmonyPriority(Priority.First)]
     internal class CardChoice_DoPick_Patch
     {
-        private static bool Prefix()
+        private static bool Prefix(int picketIDToSet)
         {
-            return Plugin.picks != 0;
+            DrawN.currentDraws = TeamRules.ForPlayer(picketIDToSet, TeamRules.Draws); // このあとの StartPick / Spawn で使う
+            return TeamRules.ForPlayer(picketIDToSet, TeamRules.Picks) != 0;
         }
 
         private static void Postfix(int picketIDToSet)
@@ -717,6 +1626,14 @@ namespace RoundsJPSettings
         // 標準 (5枚) から一度でも変えたら true。標準のままならゲーム本来の配置を一切いじらない。
         internal static bool layoutModified = false;
 
+        // 今引いている人のチームの候補枚数。DoPick のたびに決め直す (0 = まだ誰も引いていない)
+        internal static int currentDraws = 0;
+
+        internal static int Count
+        {
+            get { return currentDraws > 0 ? currentDraws : Plugin.draws; }
+        }
+
         private const float arc_A = 0.2102040816f;
         private const float arc_B = 1.959183674f;
         private const float arc_C = -1.959183674f;
@@ -732,7 +1649,7 @@ namespace RoundsJPSettings
 
         internal static bool Active
         {
-            get { return Plugin.draws != 5 || layoutModified; }
+            get { return Count != 5 || layoutModified; }
         }
 
         private static float Arc(float x, float offset)
@@ -895,7 +1812,7 @@ namespace RoundsJPSettings
                 }
             }
 
-            int n = Plugin.draws;
+            int n = DrawN.Count;
             List<Vector3> screen = DrawN.GetPositions(n, 0f);
             List<Quaternion> rotations = DrawN.GetRotations(screen);
             Vector3 scale = DrawN.GetScale(n);
@@ -927,11 +1844,31 @@ namespace RoundsJPSettings
             {
                 return;
             }
-            __result.transform.localScale = DrawN.GetScale(Plugin.draws);
+            int n = DrawN.Count;
+            __result.transform.localScale = DrawN.GetScale(n);
             PhotonView view = __result.GetComponent<PhotonView>();
             if (view != null)
             {
-                NetworkingManager.RPC_Others(typeof(CardChoice_Spawn_Patch), "RPCO_ScaleCard", new object[] { view.ViewID });
+                if (n == Plugin.draws)
+                {
+                    NetworkingManager.RPC_Others(typeof(CardChoice_Spawn_Patch), "RPCO_ScaleCard", new object[] { view.ViewID });
+                }
+                else
+                {
+                    // チームごとの枚数のときだけ枚数も送る。チームごとの値は全員が対応版のときしか
+                    // 有効にならないので、この RPC が旧バージョンの人に届くことはない
+                    NetworkingManager.RPC_Others(typeof(CardChoice_Spawn_Patch), "RPCO_ScaleCardN", new object[] { view.ViewID, n });
+                }
+            }
+        }
+
+        [UnboundRPC]
+        private static void RPCO_ScaleCardN(int viewID, int n)
+        {
+            PhotonView view = PhotonView.Find(viewID);
+            if (view != null)
+            {
+                view.gameObject.transform.localScale = DrawN.GetScale(n);
             }
         }
 
@@ -1019,6 +1956,7 @@ namespace RoundsJPSettings
     //    - 勝利までのラウンド数: 今の値 + パネルの値 (もう1試合分続ける)
     //    - ラウンド勝利のポイント数: パネルの値
     //  にする。カードの枚数・候補の数・開始サイドは次のピック/ラウンドからそのまま効く。
+    //  チームごとの上書きがあるときは、チームごとに同じ計算をする (TeamRules.ContinueMatch)。
     //  「リマッチ」はゲームの開始処理 (GameStart) を通るので、そこで普通に反映される。
     //  この RPC は全員で走り、値はホストから同期済みのものを使う。
     // =====================================================================
@@ -1056,13 +1994,16 @@ namespace RoundsJPSettings
             {
                 IGameModeHandler gm = GameModeManager.CurrentHandler;
                 if (gm == null || gm.Settings == null) return;
+                // チームごとの目標も「そのチームの今の目標 + そのチームの設定値」に伸ばす。
+                // 上書きがなければ MaxRounds = __state + Plugin.rounds / MaxPoints = Plugin.points で従来と同じ
+                TeamRules.ContinueMatch(__state);
                 if (__state > 0 && gm.Settings.ContainsKey("roundsToWinGame"))
                 {
-                    gm.ChangeSetting("roundsToWinGame", __state + Plugin.rounds);
+                    gm.ChangeSetting("roundsToWinGame", TeamRules.MaxRounds());
                 }
                 if (gm.Settings.ContainsKey("pointsToWinRound"))
                 {
-                    gm.ChangeSetting("pointsToWinRound", Plugin.points);
+                    gm.ChangeSetting("pointsToWinRound", TeamRules.MaxPoints());
                 }
             }
             catch (Exception e)
@@ -1199,6 +2140,16 @@ namespace RoundsJPSettings
             { "Fixed starting sides", "開始サイドを固定する|チームの左右を固定|毎ラウンド同じ左右から始める|チームの左右を入れかえない|左右を入れかえない|チームの左右：ランダムをオフ" },
             { "RULES", "ゲーム設定|ルール" },
             { "Only the host can change these", "ホストだけが変えられます|ホストのオプション" },
+            // チームごとのルール
+            { "Applies to", "対象のチーム|チームを選ぶ|チーム" },
+            { "All teams", "全チーム共通|すべてのチーム" },
+            { "Reset this team's rules", "このチームの設定を消す|このチームをリセット|チームをリセット" },
+            { "Reset all team rules", "チームごとの設定を全部消す|すべてのチームをリセット" },
+            { "* Some teams have their own value", "* チームごとに違う値があります|* チームで数がちがう" },
+            { "* Set for this team only", "* このチームだけの値|* このチームだけ" },
+            { "Team rules are off in this mode", "このモードではチームごとの設定は使えません|このモードはすべてのプレイヤーが同じルール" },
+            { "Team rules are off: someone has an older mod version", "古い MOD の人がいるのでチームごとの設定はオフ|MOD のバージョンがちがうのでチームのルールはオフ" },
+            { "Team rules can be set in the lobby", "チームごとの設定はロビーのルールパネルで変えられます|チームのルールはロビーで変えられます|チームのルールはロビーで" },
             { "ON", "オン" },
             { "OFF", "オフ" },
             // UnboundLib
@@ -1207,6 +2158,21 @@ namespace RoundsJPSettings
             { "Toggle Cards", "カードのオン/オフ" },
             { "Toggle Levels", "マップのオン/オフ" },
             { "CREDITS", "クレジット" },
+            { "ROUNDS UNBOUND", "ROUNDS UNBOUND 設定|ROUNDS UNBOUND オプション" },
+            { "Rounds Unbound Options", "ROUNDS UNBOUND の設定|ROUNDS UNBOUND のオプション" },
+            { "Lock mouse to the game window (normally the game only does this for exclusive fullscreen)", "マウスをゲーム画面に固定する|マウスをゲームの外に出さない|マウスをロックする" },
+            { "Sync art with host in multiplayer games", "マルチプレイでホストと絵を同期する|ホストと見た目を合わせる" },
+            // カード/マップのオン・オフ画面 (UnboundLib)
+            { "Toggle All", "全部オン/オフ|すべてオン/オフ" },
+            { "Search...", "検索...|さがす..." },
+            { "Search", "検索|さがす" },
+            { "Help", "ヘルプ" },
+            { "Vanilla", "バニラ" },
+            { "Modded", "MOD のみ" },
+            { "Default physics", "標準の物理|デフォルト物理" },
+            // "Draw Thumbnails" / "Redraw All" は UnboundLib が表示文字を読み戻して
+            // 状態判定に使うため訳さない (訳すとボタンの動作が変わる)
+            { "Redraw Selected Map Thumbnails", "選んだマップの画像を描き直す|マップの画像を作りなおす" },
         };
 
         private static readonly Dictionary<string, string> colors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1237,6 +2203,9 @@ namespace RoundsJPSettings
             { "LEFT/RIGHT", "左右" },
         };
         private static readonly Regex teamNumber =new Regex(@"^Team (\d+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex sortBy = new Regex(@"^Sort By:\s*(Name|Rarity)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex viewing = new Regex(@"^Viewing:\s*(.+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex perLine = new Regex(@"^(?:Cards|Maps) Per Line:\s*(\d+)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static string Color(string name)
         {
@@ -1246,7 +2215,7 @@ namespace RoundsJPSettings
 
         internal static string Translate(string s)
         {
-            if (string.IsNullOrEmpty(s) || s.Length > 120)
+            if (string.IsNullOrEmpty(s))
             {
                 return s;
             }
@@ -1255,6 +2224,10 @@ namespace RoundsJPSettings
             if (exact.TryGetValue(trimmed, out jp))
             {
                 return jp;
+            }
+            if (s.Length > 120)
+            {
+                return s;
             }
 
             Match m = missingTranslation.Match(trimmed);
@@ -1305,6 +2278,35 @@ namespace RoundsJPSettings
             if (colors.ContainsKey(trimmed))
             {
                 return Color(trimmed);
+            }
+            // カード/マップのオン・オフ画面の表示
+            m = sortBy.Match(trimmed);
+            if (m.Success)
+            {
+                return string.Equals(m.Groups[1].Value, "Name", StringComparison.OrdinalIgnoreCase)
+                    ? "並び順：名前|ソート：名前" : "並び順：レア度|ソート：レアリティ";
+            }
+            m = viewing.Match(trimmed);
+            if (m.Success)
+            {
+                string cat = m.Groups[1].Value.Trim();
+                string catJp;
+                if (exact.TryGetValue(cat, out catJp) &&
+                    (string.Equals(cat, "Vanilla", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(cat, "Modded", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(cat, "Default physics", StringComparison.OrdinalIgnoreCase)))
+                {
+                    List<string> outs = new List<string>();
+                    foreach (string c in catJp.Split('|')) outs.Add("表示中：" + c);
+                    return string.Join("|", outs.ToArray());
+                }
+                return "表示中：" + cat;
+            }
+            m = perLine.Match(trimmed);
+            if (m.Success)
+            {
+                bool cards = trimmed.StartsWith("Cards", StringComparison.OrdinalIgnoreCase);
+                return (cards ? "1行のカード数：" : "1行のマップ数：") + m.Groups[1].Value;
             }
             return s;
         }
@@ -1400,6 +2402,11 @@ namespace RoundsJPSettings
             all.AddRange(colors.Values);
             all.Add("を待っています");
             all.Add("チームにポイント");
+            all.Add("並び順：名前|ソート：名前");
+            all.Add("並び順：レア度|ソート：レアリティ");
+            all.Add("表示中：バニラ");
+            all.Add("1行のカード数：0123456789");
+            all.Add("1行のマップ数：0123456789");
             int bad = 0;
             foreach (string entry in all.Distinct())
             {
@@ -1575,6 +2582,59 @@ namespace RoundsJPSettings
             if (fallback == null || font == fallback) return;
             if (font.fallbackFontAssetTable == null) font.fallbackFontAssetTable = new List<TMP_FontAsset>();
             if (!font.fallbackFontAssetTable.Contains(fallback)) font.fallbackFontAssetTable.Add(fallback);
+        }
+
+        // ---------- カード/マップのオン・オフ画面 ----------
+        // この画面のボタンや説明文は UnboundLib のプレハブに焼き込まれていて、
+        // text への代入を通らないので上のパッチで訳せない。画面が開いている間だけ
+        // 上部 (Top) と説明 (InfoMenu) の文字を見て、辞書にあるものは入れ直して訳す。
+        // 辞書にない英語は1回だけログに出す (訳語追加の材料にする)。
+        private static float nextToggleMenuTime = 0f;
+        private static readonly HashSet<string> loggedUntranslated = new HashSet<string>();
+
+        internal static void ToggleMenuTick()
+        {
+            if (Plugin.TranslateConfig == null || !Plugin.TranslateConfig.Value) return;
+            if (Time.unscaledTime < nextToggleMenuTime) return;
+            nextToggleMenuTime = Time.unscaledTime + 1f;
+            try
+            {
+                foreach (Canvas canvas in UnityEngine.Object.FindObjectsOfType<Canvas>())
+                {
+                    if (canvas == null || !canvas.gameObject.activeInHierarchy) continue;
+                    string menuName = null;
+                    if (canvas.name.StartsWith("CardMenuCanvas", StringComparison.Ordinal)) menuName = "CardMenu";
+                    else if (canvas.name.StartsWith("MapMenuCanvas", StringComparison.Ordinal)) menuName = "MapMenu";
+                    else continue;
+                    foreach (string part in new string[] { "Top", "InfoMenu" })
+                    {
+                        Transform root = canvas.transform.Find(menuName + "/" + part);
+                        if (root == null) continue;
+                        foreach (TMP_Text t in root.GetComponentsInChildren<TMP_Text>(true))
+                        {
+                            if (t == null || !t.gameObject.activeInHierarchy) continue;
+                            TMP_InputField input = t.GetComponentInParent<TMP_InputField>();
+                            if (input != null && t != input.placeholder) continue;
+                            string s = t.text;
+                            if (string.IsNullOrEmpty(s) || HasJapanese(s)) continue;
+                            string trimmed = s.Trim();
+                            if (Translate(trimmed) != trimmed)
+                            {
+                                t.text = s; // set_text のパッチで訳される
+                            }
+                            else if (trimmed.Length > 1 && loggedUntranslated.Add(trimmed))
+                            {
+                                UnityEngine.Debug.Log("[RoundsJPSettings] 未訳 (カード/マップ画面): " + trimmed.Replace("\r", "\\r").Replace("\n", "\\n"));
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                nextToggleMenuTime = float.MaxValue;
+                UnityEngine.Debug.LogError("[RoundsJPSettings] カード/マップ画面の日本語化を停止: " + e);
+            }
         }
 
         // Plugin.Update から呼ぶ。読み込まれた英字フォントに代わりのフォントを足す
