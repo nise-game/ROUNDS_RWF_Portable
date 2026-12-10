@@ -18,12 +18,13 @@
 | 7 | P0: `modules/` に無い依存の警告 | 成功。sh・ps1・`list_mods.py` の 3 つとも警告。修正前は sh と `list_mods.py` とも出なかった |
 | 8 | 壊れた構成でのロック生成、URL を書き換えたロック | どちらも拒否（終了コード 1 と 2） |
 | 9 | `tests/test_tools.py`（通信なし） | 9 件すべて成功 |
+| 10 | Linux の Proton 直接実行（`tests/test_launch.py`。偽の Steam と Proton を使用） | 18 件すべて成功。**実ゲームでは未確認** |
 
 ## 確認できていないこと
 
 - **Windows と PowerShell 5.1 では動かしていない。** `sync_modules.ps1` は Linux 上の PowerShell 7.7.1 で動かし、sh 版と展開結果・状態ファイルが同じになることだけを確かめた。フレンドの Windows が使うのは 5.1。
 - **ゲームは起動していない。** 試験に使った mod が ROUNDS で動くかどうかは分からない。DuctTape は「patchers を持つ mod」の例として取り込んだだけで、RWFP での動作検証ではない。
-- `install.*` と `play.*` は、Steam と ROUNDS が無いので実行していない。
+- `install.*` と `play.*` は、この VM に Steam と ROUNDS が無いので本物に対しては実行していない。sh 版だけ、偽の環境で動かした（10 節）。
 - Thunderstore から取り直せることを確かめたのは PlayerJumpPatch 0.0.2 の 1 つだけ。
 
 ## 1. ロック生成
@@ -367,3 +368,54 @@ OK
 
 - BepInEx に `bbepis-BepInExPack`・`BepInEx-BepInExPack` という別名で依存する mod がある（最新版で計 14 件の依存）。そのまま警告すると誤報になるため、例外に入れた。
 - `lockfile.py` と `ensure.py` は他のツールを import するので、パックに `__pycache__` ができた。作らないようにした。
+
+## 10. Linux の起動方式の変更（Proton 直接実行）
+
+`scripts/rwf.sh` の `play` を、`steam -applaunch` から Proton の直接実行に変えた。方式の説明は PLATFORM.md の「Linux の起動方式」を参照。
+
+**この VM には Steam・Proton・ROUNDS が無いため、実ゲームの起動は試していない。** 一時フォルダに偽の HOME・Steam・Proton・pgrep を作り、スクリプトの判断と、Proton に渡る環境変数・引数・作業フォルダを確かめた。
+
+```console
+$ python3 tests/test_launch.py
+..................
+----------------------------------------------------------------------
+Ran 18 tests in 7.710s
+
+OK
+
+$ python3 tests/test_tools.py
+.........
+----------------------------------------------------------------------
+Ran 9 tests in 0.092s
+
+OK
+```
+
+awk は gawk と mawk の両方で成功した。
+
+確かめたこと:
+
+- Proton の選択: ROUNDS への割り当て → 既定 → 最新の順。割り当て先が未導入なら次の候補へ進む。10.0 を 9.0 より新しいと判定する。GE-Proton は内部名で探す。
+- 起動: 別ライブラリ（空白入りのパス）での compatdata の解決。Steam が未起動なら先に起動して待つ。Proton がすぐ失敗したらログを表示する。ROUNDS が起動中なら同期も起動もしない。
+- フォールバック: Proton なし、Proton 環境なし、Steam が起動しない、Flatpak 版の 4 通りで、理由を表示して `-applaunch` に切り替わる。
+- `install` → `play` → `uninstall` を通しても、`config.vdf` と、起動オプションの入る `localconfig.vdf` は変わらない。
+
+偽の環境でのドライラン（一時フォルダ名は `/tmp/T` に置き換えた）:
+
+```console
+$ bash play.sh --dry-run
+[ドライラン] 起動も mod の同期もしません
+方式: Proton 直接実行
+Proton: /tmp/T/home/.local/share/Steam/steamapps/common/Proton 9.0 (Beta)（ROUNDS への割り当て: proton_9）
+Steam: 起動中
+作業フォルダ: /tmp/T/Game Library/steamapps/common/ROUNDS
+コマンド: env STEAM_COMPAT_CLIENT_INSTALL_PATH=/tmp/T/home/.local/share/Steam STEAM_COMPAT_DATA_PATH=/tmp/T/Game\ Library/steamapps/compatdata/1557740 STEAM_COMPAT_INSTALL_PATH=/tmp/T/Game\ Library/steamapps/common/ROUNDS STEAM_COMPAT_APP_ID=1557740 SteamAppId=1557740 SteamGameId=1557740 WINEDLLOVERRIDES=winhttp=n\,b /tmp/T/home/.local/share/Steam/steamapps/common/Proton\ 9.0\ \(Beta\)/proton run /tmp/T/Game\ Library/steamapps/common/ROUNDS/ROUNDS.exe --doorstop-enable true --doorstop-target Z:\\tmp\\T\\pack\\BepInEx\\core\\BepInEx.Preloader.dll
+```
+
+### 実機で確かめること
+
+1. `bash play.sh` で MOD ボタンが出て、`BepInEx/LogOutput.log` が更新されるか。Steam から起動すると mod なしのままか。
+2. `--dry-run` に出る Proton が、Steam がふだん使うものと同じか。Steam 側に割り当ても既定も無いときは「導入済みの最新」を使うので、違う版になることがある。Proton 環境を共用しているため、その場合は ROUNDS に Proton を明示的に割り当てるのが安全。
+3. Steamworks の初期化とオンライン対戦。Steam のオーバーレイ（Shift+Tab、フレンド招待）は、Steam 経由でない起動では出ない可能性がある。
+4. Steam を終了した状態からの起動。Steam の準備は「画面のプロセスが出てから 10 秒」で判断しており、ログインの完了は見ていない。足りなければ `RWFP_STEAM_SETTLE=30 bash play.sh` のように延ばせる。
+5. Steam Linux Runtime（Steam が Proton を動かすときに使うコンテナ）は使わず、ホスト上で直接実行する。ディストリビューションによってはライブラリ不足で起動しない可能性がある。そのときは `BepInEx/proton_launch.log` を見る。

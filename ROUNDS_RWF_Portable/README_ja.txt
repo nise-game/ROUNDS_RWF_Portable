@@ -35,15 +35,14 @@ mod 本体と設定はすべてこのフォルダの中にあり、ゲームフ�
 1. このフォルダを好きな場所に置く（例: ~/Games/ROUNDS_RWF_Portable）
    スペースや日本語を含まないパスにしてください。
 2. ターミナルで  bash install.sh  を実行
-3. 表示された起動オプションを、Steam の ROUNDS → プロパティ → 起動オプション に貼る
-   [A] WINEDLLOVERRIDES="winhttp=n,b" %command%
-       → 普段は mod なし。bash play.sh で起動したときだけ mod 入り
-   [B] [A] にこのフォルダの場所を足したもの（install.sh が表示します）
-       → Steam から起動すると常に mod 入り。Steam Deck のゲームモードではこちらが便利
-4. [A] の場合は  bash play.sh  で起動
+3. bash play.sh  で mod 入り ROUNDS が起動
+   Steam から普通に起動すると、今まで通り mod なしで遊べます。
+- Steam の起動オプションの設定は要りません。
+  以前の版の案内で WINEDLLOVERRIDES=... を貼った人は、消してください
+  （[B] の方を貼ったままだと、Steam から起動しても mod 入りになります）。
 - zip を Windows で作ったため実行権限が付いていません。「bash ○○.sh」で実行してください。
 - Windows の人と同じフォルダの中身なら、そのまま一緒に遊べます。
-- Linux / Proton での動作は確認済みです。
+- ※ Linux / Proton での動作はまだ確認していません。
 
 
 ■ やめるとき

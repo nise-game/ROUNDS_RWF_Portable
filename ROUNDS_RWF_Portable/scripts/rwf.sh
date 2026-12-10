@@ -6,6 +6,11 @@ APPID=1557740
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GAME_FILES="$ROOT/game_files"
 PRELOADER="$ROOT/BepInEx/core/BepInEx.Preloader.dll"
+PROTON_LOG="$ROOT/BepInEx/proton_launch.log"
+# 待ち時間（秒）。tests/test_launch.py が短くするために環境変数で変えられる
+STEAM_TIMEOUT="${RWFP_STEAM_TIMEOUT:-120}"   # Steam の起動を待つ上限
+STEAM_SETTLE="${RWFP_STEAM_SETTLE:-10}"      # Steam の画面が出てからログインが済むまでの余裕
+LAUNCH_CHECK="${RWFP_LAUNCH_CHECK:-5}"       # 起動直後の失敗を見張る時間
 
 die() { echo "エラー: $*" >&2; exit 1; }
 
@@ -21,26 +26,23 @@ steam_roots() {
   done
 }
 
-find_game_dir() {
-  local root lib libs
-  while read -r root; do
-    [ -n "$root" ] || continue
-    mapfile -t libs < <(echo "$root"; grep -oP '"path"\s+"\K[^"]+' "$root/steamapps/libraryfolders.vdf" 2>/dev/null || true)
-    for lib in "${libs[@]}"; do
+# $1 = Steam 本体のフォルダ。ライブラリのフォルダを 1 行ずつ出す
+steam_libs() {
+  echo "$1"
+  grep -oP '"path"\s+"\K[^"]+' "$1/steamapps/libraryfolders.vdf" 2>/dev/null || true
+}
+
+# ROUNDS を探して STEAM_ROOT / LIB / GAME を設定する
+find_game() {
+  local root lib
+  while IFS= read -r root; do
+    while IFS= read -r lib; do
       if [ -f "$lib/steamapps/common/ROUNDS/ROUNDS.exe" ]; then
-        echo "$lib/steamapps/common/ROUNDS"; return 0
+        STEAM_ROOT="$root"; LIB="$lib"; GAME="$lib/steamapps/common/ROUNDS"; return 0
       fi
-    done
+    done < <(steam_libs "$root")
   done < <(steam_roots)
   return 1
-}
-
-launch_options() {
-  printf 'WINEDLLOVERRIDES="winhttp=n,b" %%command%%'
-}
-
-launch_options_always_mod() {
-  printf 'WINEDLLOVERRIDES="winhttp=n,b" %%command%% --doorstop-enable true --doorstop-target "%s"' "$(win_path "$PRELOADER")"
 }
 
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
@@ -51,9 +53,210 @@ steam_cmd() {
   else return 1; fi
 }
 
+# --- Proton の選択 ---------------------------------------------------------
+
+# Valve の VDF を「キー/キー/キー<TAB>値」の行に直す
+vdf_flat() {
+  awk '
+    {
+      line = $0
+      while (1) {
+        sub(/^[ \t\r]+/, "", line)
+        if (line == "" || substr(line, 1, 2) == "//") break
+        c = substr(line, 1, 1)
+        if (c == "{") { stack[++depth] = key; has_key = 0; line = substr(line, 2); continue }
+        if (c == "}") { if (depth > 0) depth--; has_key = 0; line = substr(line, 2); continue }
+        if (c == "\"") {
+          if (!match(line, /^"([^"\\]|\\.)*"/)) break
+          tok = substr(line, 2, RLENGTH - 2); gsub(/\\\\/, "\\", tok)
+        } else {
+          match(line, /^[^ \t\r{}"]+/)
+          tok = substr(line, 1, RLENGTH)
+        }
+        line = substr(line, RLENGTH + 1)
+        if (!has_key) { key = tok; has_key = 1; continue }
+        path = ""
+        for (i = 1; i <= depth; i++) path = path stack[i] "/"
+        print path key "\t" tok
+        has_key = 0
+      }
+    }' "$1"
+}
+
+# config.vdf の CompatToolMapping で $1（AppID。0 は全体の既定）に割り当てられたツール名
+mapped_tool() {
+  [ -f "$STEAM_ROOT/config/config.vdf" ] || return 0
+  vdf_flat "$STEAM_ROOT/config/config.vdf" | awk -F '\t' \
+    -v want="installconfigstore/software/valve/steam/compattoolmapping/$1/name" \
+    'tolower($1) == want { name = $2 } END { print name }'
+}
+
+# 追加の互換ツール（GE-Proton など）を「内部名<TAB>フォルダ」で出す
+custom_protons() {
+  local base vdf path value dir extra=()
+  IFS=: read -r -a extra <<< "${STEAM_EXTRA_COMPAT_TOOLS_PATHS:-}"
+  for base in "$STEAM_ROOT/compatibilitytools.d" "${extra[@]}" \
+              /usr/local/share/steam/compatibilitytools.d /usr/share/steam/compatibilitytools.d; do
+    [ -n "$base" ] || continue
+    for vdf in "$base"/*/compatibilitytool.vdf "$base"/*.vdf; do
+      [ -f "$vdf" ] || continue
+      while IFS=$'\t' read -r path value; do
+        case "$path" in compatibilitytools/compat_tools/*/install_path) ;; *) continue;; esac
+        case "$value" in /*) dir="$value";; .) dir="${vdf%/*}";; *) dir="${vdf%/*}/$value";; esac
+        path="${path%/install_path}"
+        if [ -x "$dir/proton" ]; then printf '%s\t%s\n' "${path##*/}" "$dir"; fi
+      done < <(vdf_flat "$vdf")
+    done
+  done
+}
+
+# Steam で入れた Proton を「メジャー<TAB>マイナー<TAB>フォルダ」で出す（Experimental と Hotfix は番号の代わりに名前）
+official_protons() {
+  local lib d
+  while IFS= read -r lib; do
+    for d in "$lib/steamapps/common/Proton"*; do
+      [ -x "$d/proton" ] || continue
+      if [[ "${d##*/}" =~ ^Proton\ ([0-9]+)\.([0-9]+) ]]; then
+        printf '%s\t%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$d"
+      elif [ "${d##*/}" = "Proton - Experimental" ]; then printf 'experimental\t-\t%s\n' "$d"
+      elif [ "${d##*/}" = "Proton Hotfix" ]; then printf 'hotfix\t-\t%s\n' "$d"
+      fi
+    done
+  done < <(steam_libs "$STEAM_ROOT")
+}
+
+# Steam 内部のツール名（proton_9, proton_63, proton_experimental, GE-Proton9-20 など）-> フォルダ
+tool_dir() {
+  local name major minor dir id
+  while IFS=$'\t' read -r name dir; do
+    if [ "$name" = "$1" ]; then echo "$dir"; return 0; fi
+  done < <(custom_protons)
+  case "$1" in proton_*|proton-*) id="${1#proton?}";; *) return 1;; esac
+  while IFS=$'\t' read -r major minor dir; do
+    # 5.0 は proton_5、6.3 は proton_63 のように、.0 だけ省略される
+    if [ "$id" = "$major" ] && [[ "$minor" = 0 || "$minor" = - ]] || [ "$id" = "$major$minor" ]; then
+      echo "$dir"; return 0
+    fi
+  done < <(official_protons)
+  return 1
+}
+
+# 番号付きの正式版で一番新しいもの -> Experimental -> Hotfix -> 追加の互換ツール
+latest_proton() {
+  local list dir
+  list="$(official_protons)"
+  dir="$(grep -P '^\d' <<< "$list" | sort -t $'\t' -k1,1n -k2,2n | tail -n 1 | cut -f 3 || true)"
+  [ -n "$dir" ] || dir="$(grep '^experimental' <<< "$list" | head -n 1 | cut -f 3 || true)"
+  [ -n "$dir" ] || dir="$(grep '^hotfix' <<< "$list" | head -n 1 | cut -f 3 || true)"
+  [ -n "$dir" ] || dir="$(custom_protons | sort -V | tail -n 1 | cut -f 2)"
+  [ -n "$dir" ] && echo "$dir"
+}
+
+# PROTON（フォルダ）と PROTON_WHY（選んだ理由）を設定する
+resolve_proton() {
+  local id label name
+  for id in "$APPID" 0; do
+    if [ "$id" = 0 ]; then label="Steam の既定"; else label="ROUNDS への割り当て"; fi
+    name="$(mapped_tool "$id")"
+    [ -n "$name" ] || continue
+    if PROTON="$(tool_dir "$name")"; then PROTON_WHY="$label: $name"; return 0; fi
+    echo "注意: ${label}「$name」の Proton が見つからないので、次の候補を探します" >&2
+  done
+  PROTON="$(latest_proton)" || return 1
+  PROTON_WHY="Steam に指定がないので導入済みの最新"
+}
+
+# --- 起動 -------------------------------------------------------------------
+
+# Proton を直接実行できるなら CMD を組み立てる。できないなら WHY_NOT に理由を入れて 1 を返す
+build_direct_command() {
+  local compat="$LIB/steamapps/compatdata/$APPID"
+  case "$(readlink -f "$STEAM_ROOT")" in
+    "$(readlink -f "$HOME")"/.var/app/*|"$(readlink -f "$HOME")"/snap/*)
+      WHY_NOT="Flatpak / Snap 版の Steam では Proton を外から直接実行できません"; return 1;;
+  esac
+  if ! command -v python3 >/dev/null 2>&1; then WHY_NOT="Proton の実行に必要な python3 がありません"; return 1; fi
+  if ! resolve_proton; then WHY_NOT="Proton が見つかりません"; return 1; fi
+  if [ ! -d "$compat/pfx" ]; then
+    WHY_NOT="ROUNDS の Proton 環境がまだ作られていません（Steam から一度起動すると作られます。次からは直接実行できます）"; return 1
+  fi
+  # SteamAppId が無いと、ゲームが Steam 経由で起動し直して mod なしになることがある
+  CMD=(env
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH=$STEAM_ROOT"
+    "STEAM_COMPAT_DATA_PATH=$compat"
+    "STEAM_COMPAT_INSTALL_PATH=$GAME"
+    "STEAM_COMPAT_APP_ID=$APPID"
+    "SteamAppId=$APPID"
+    "SteamGameId=$APPID"
+    "WINEDLLOVERRIDES=winhttp=n,b"
+    "$PROTON/proton" run "$GAME/ROUNDS.exe"
+    --doorstop-enable true --doorstop-target "$(win_path "$PRELOADER")")
+}
+
+running() { pgrep -u "$(id -u)" -x "$1" >/dev/null 2>&1; }
+
+# Steam が動いていなければ起動して待つ。起動できなければ WHY_NOT に理由を入れて 1 を返す
+ensure_steam() {
+  local steam i
+  running steam && return 0
+  if ! steam="$(steam_cmd)"; then WHY_NOT="Steam が起動しておらず、steam コマンドも見つかりません"; return 1; fi
+  echo "Steam を起動して待っています（ログイン画面が出たらログインしてください）..."
+  # shellcheck disable=SC2086
+  nohup $steam -silent >/dev/null 2>&1 &
+  for ((i = 0; i < STEAM_TIMEOUT; i++)); do
+    # steamwebhelper は Steam の画面を出すプロセス。本体の更新が終わってから現れる
+    if running steam && running steamwebhelper; then sleep "$STEAM_SETTLE"; return 0; fi
+    sleep 1
+  done
+  if running steam; then echo "注意: Steam の準備が終わったか確認できませんでしたが、続けます" >&2; return 0; fi
+  WHY_NOT="Steam が ${STEAM_TIMEOUT} 秒待っても起動しませんでした"; return 1
+}
+
+launch_direct() {
+  local pid rc=0
+  echo "mod 入り ROUNDS を起動します...（${PROTON##*/} / $PROTON_WHY）"
+  cd "$GAME"
+  nohup "${CMD[@]}" >"$PROTON_LOG" 2>&1 &
+  pid=$!
+  sleep "$LAUNCH_CHECK"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" || rc=$?
+    tail -n 15 "$PROTON_LOG" >&2
+    die "Proton がすぐに終了しました（終了コード $rc）。ログ: $PROTON_LOG"
+  fi
+}
+
+fallback_notice() {
+  echo "注意: $WHY_NOT" >&2
+  echo "注意: 代わりに Steam 経由（-applaunch）で起動します。この方法では mod が読み込まれず、通常の ROUNDS になることがあります。" >&2
+}
+
+launch_fallback() {
+  local steam
+  fallback_notice
+  steam="$(steam_cmd)" || die "steam コマンドが見つかりません"
+  # shellcheck disable=SC2086
+  nohup $steam "${APPLAUNCH[@]}" >/dev/null 2>&1 &
+}
+
+dry_run() {
+  echo "[ドライラン] 起動も mod の同期もしません"
+  if build_direct_command; then
+    echo "方式: Proton 直接実行"
+    echo "Proton: $PROTON（$PROTON_WHY）"
+    if running steam; then echo "Steam: 起動中"; else echo "Steam: 未起動（実際の起動では先に起動して待ちます）"; fi
+    echo "作業フォルダ: $GAME"
+    echo "コマンド:$(printf ' %q' "${CMD[@]}")"
+  else
+    echo "方式: Steam 経由（フォールバック）"
+    fallback_notice
+    echo "コマンド: $(steam_cmd || echo steam)$(printf ' %q' "${APPLAUNCH[@]}")"
+  fi
+}
+
 case "${1:-}" in
   install)
-    GAME="$(find_game_dir)" || die "ROUNDS のインストール先が見つかりません"
+    find_game || die "ROUNDS のインストール先が見つかりません"
     echo "ROUNDS のフォルダ: $GAME"
     for f in winhttp.dll doorstop_config.ini; do
       if [ -f "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
@@ -62,40 +265,34 @@ case "${1:-}" in
       fi
       cp "$GAME_FILES/$f" "$GAME/$f"
     done
-    cat <<EOF
-
-ゲームフォルダへの導入が終わりました。最後に Steam の設定が 1 つ必要です。
-Steam で ROUNDS を右クリック -> プロパティ -> 一般 -> 起動オプション に、
-次のどちらかを貼り付けてください。
-
-[A] 普段は mod なし、play.sh で起動したときだけ mod 入り（おすすめ）
-$(launch_options)
-
-[B] Steam から起動すると常に mod 入り（Steam Deck のゲームモード向け）
-$(launch_options_always_mod)
-
-EOF
+    echo
+    echo "導入しました。bash play.sh で mod 入り ROUNDS が起動します。"
+    echo "(Steam から普通に起動した場合は今まで通り mod なしです。Steam 側の設定は要りません)"
     case "$ROOT" in *" "*) echo "注意: このフォルダのパスにスペースが含まれています。英数字だけのパスに移すことをおすすめします。";; esac
     ;;
   play)
     [ -f "$PRELOADER" ] || die "BepInEx が見つかりません: $PRELOADER"
-    GAME="$(find_game_dir)" || die "ROUNDS のインストール先が見つかりません"
+    find_game || die "ROUNDS のインストール先が見つかりません"
     same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" || die "先に install.sh を実行してください"
-    STEAM="$(steam_cmd)" || die "steam コマンドが見つかりません"
+    APPLAUNCH=(-applaunch "$APPID" --doorstop-enable true --doorstop-target "$(win_path "$PRELOADER")")
+    case "${2:-}" in
+      "") ;;
+      --dry-run) dry_run; exit 0;;
+      *) die "play で使えるオプションは --dry-run だけです: $2";;
+    esac
+    if running ROUNDS.exe; then die "ROUNDS がすでに起動しています。終了してからもう一度実行してください"; fi
     if [ -f "$ROOT/tools/sync_modules.sh" ]; then bash "$ROOT/tools/sync_modules.sh" "$ROOT" || die "追加 mod の同期に失敗しました"; fi
-    echo "mod 入り ROUNDS を起動します..."
-    echo "(起動オプションに WINEDLLOVERRIDES=\"winhttp=n,b\" %command% が必要です。mod が効かないときは install.sh の表示を確認してください)"
-    # shellcheck disable=SC2086
-    nohup $STEAM -applaunch "$APPID" --doorstop-enable true --doorstop-target "$(win_path "$PRELOADER")" >/dev/null 2>&1 &
+    if build_direct_command && ensure_steam; then launch_direct; else launch_fallback; fi
     ;;
   uninstall)
-    GAME="$(find_game_dir)" || die "ROUNDS のインストール先が見つかりません"
+    find_game || die "ROUNDS のインストール先が見つかりません"
     for f in winhttp.dll doorstop_config.ini; do
       if same_file "$GAME_FILES/$f" "$GAME/$f"; then rm "$GAME/$f"; echo "$f を削除しました"
       elif [ -f "$GAME/$f" ]; then echo "$f はこのパッケージ以外のものなので残しました"; fi
     done
-    echo "Steam の起動オプションに入れた WINEDLLOVERRIDES=... も消しておいてください。"
+    echo "ゲームフォルダから取り除きました。このフォルダごと削除すれば完全に消えます。"
+    echo "(以前の版の案内で Steam の起動オプションに WINEDLLOVERRIDES=... を貼った場合は、それも消してください)"
     ;;
   *)
-    echo "使い方: bash $0 install|play|uninstall"; exit 1;;
+    echo "使い方: bash $0 install|play [--dry-run]|uninstall"; exit 1;;
 esac

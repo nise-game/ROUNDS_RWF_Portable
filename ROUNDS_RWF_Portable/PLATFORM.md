@@ -1,7 +1,7 @@
 # RWF Portable プラットフォーム（追加 mod の出し入れ）
 
 RWF Portable に、追加 mod を「保管庫（modules/）に置いておき、profile.txt で選んだものだけを起動前に有効化する」仕組みを足したものです。
-install / play / uninstall の使い方と、ゲームフォルダに置く 2 ファイル（winhttp.dll / doorstop_config.ini）は今まで通りです（README_ja.txt を参照）。
+install / play / uninstall の使い方は README_ja.txt を参照してください。ゲームフォルダに置くのは今まで通り 2 ファイル（winhttp.dll / doorstop_config.ini）だけです。Linux の起動方式は 2026-12-10 に変わりました（[Linux の起動方式](#linux-の起動方式)）。
 
 ## 構成
 
@@ -50,6 +50,30 @@ Profile: 566cef710c3d (有効 1 個)
 - 名前は大文字小文字まで正確に書いてください（Linux では区別されます）。
 - `modules/` に無い名前や、コアと同じ名前を書いた場合は「注意:」と表示されて無視されます。
 - 有効にした mod が別の mod を必要としているのに、その mod が無効のとき、または `modules/` に無いときも「注意:」が出ます。
+
+## Linux の起動方式
+
+Windows と同じく、**`play.sh` から起動したときだけ mod 入り、Steam から起動したら通常のまま** です。Steam の起動オプションは使わず、書き換えもしません。
+
+`play.sh` は Proton を直接実行します。`WINEDLLOVERRIDES="winhttp=n,b"` と `--doorstop-enable true --doorstop-target <BepInEx.Preloader.dll>` は、この起動にだけ付きます。
+
+1. ROUNDS のあるライブラリを探す。Proton 環境は同じライブラリの `steamapps/compatdata/1557740` を使う（Steam から起動したときと共用）。
+2. 使う Proton を決める。上から順に、見つかったものを使う。
+   1. Steam の `config/config.vdf` の `CompatToolMapping` で ROUNDS に割り当てられたもの
+   2. 同じ場所の全体の既定（ID `0`）
+   3. 導入済みの最新（番号付きの正式版 → Experimental → Hotfix → GE-Proton などの追加ツール）
+3. mod を同期する（`tools/sync_modules.sh`）。
+4. Steam が動いていなければ起動して待つ（最大 120 秒。画面が出てからさらに 10 秒）。
+5. `proton run ROUNDS.exe …` を実行する。Proton の出力は `BepInEx/proton_launch.log` に残る。
+
+次のときは直接実行できないので、理由を表示して従来の `steam -applaunch` で起動します。**この場合は mod なしで起動することがあります。**
+
+- Proton か python3 が見つからない
+- ROUNDS の Proton 環境がまだ無い（Steam から一度起動すると作られる）
+- Steam が Flatpak / Snap 版
+- Steam を起動できない
+
+`bash play.sh --dry-run` は、選んだ Proton と実行するコマンドを表示するだけで、起動も同期もしません。
 
 ## 全員が同じ構成か確かめる（プロファイルハッシュ）
 
