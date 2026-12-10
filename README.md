@@ -1,0 +1,48 @@
+# ROUNDS_RWF_Portable
+
+ROUNDS（Steam）に **RoundsWithFriends（RWF）と日本語化を同梱したポータブルパック**です。Thunderstore のマネージャ（r2modman / Gale など）を入れなくても、フォルダを置いて起動するだけで mod 入り ROUNDS が遊べます。
+
+さらに、追加の mod を **URL を入れるだけで取り込み、`profile.txt` で出し入れできる**プラットフォーム層を備えています。
+
+## 特徴
+
+- **マネージャ不要・ポータブル** ：フレンド側の追加インストールはなし。パックを配って `play` するだけ
+- **素の Steam 起動はバニラのまま** ：`play.bat` / `play.sh` から起動したときだけ mod 入り。Steam の起動オプションも触らない（Linux も 2026-12-10 から起動オプション不要）
+- **URL で mod 導入** ：Thunderstore の URL を渡すと、依存 mod まで自動で取り込む（管理者側のみ Python 3 が必要）
+- **プロファイル切替** ：`profile.txt` に1行1モジュール。有効な構成は起動前に自動で同期される
+- **構成ハッシュで全員一致を確認** ：起動時に表示される `Profile: xxxxxxxxxxxx` を見せ合えば、同じ構成かどうかが分かる（中身まで見る `profile_hash_v2` とロックファイルにも対応）
+- **互換性ゲート** ：土台の UnboundLib は Bknibb 版フォーク v4。旧 UnboundLib 向け mod は取り込み時に判定し、自動では有効化しない
+
+## 使い方（遊ぶ側）
+
+1. パックを展開し、`install.bat`（Linux / Steam Deck は `install.sh`）を一度だけ実行
+2. `play.bat` / `play.sh` で起動（mod 入り）。Steam から普通に起動すればバニラ
+3. mod の出し入れは `profile.txt` を編集して再起動（詳細は [PLATFORM.md](ROUNDS_RWF_Portable/PLATFORM.md)）
+
+導入手順の詳細はパック内の `README_ja.txt` を参照してください。
+
+## 管理者向け
+
+```bash
+# Thunderstore の URL から mod を取り込む（依存も自動解決）
+python3 tools/add_mod.py https://thunderstore.io/c/rounds/p/Pykess/PlayerJumpPatch/
+
+# 一覧と現在のプロファイルハッシュ
+python3 tools/list_mods.py
+
+# 構成をロックファイルに記録し、実物との差分検出・自動修復
+python3 tools/lockfile.py
+python3 tools/ensure.py --fix
+```
+
+## ドキュメント
+
+- [プラットフォームの仕様（PLATFORM.md）](ROUNDS_RWF_Portable/PLATFORM.md) — 構成、同期の挙動、ハッシュ計算、互換性ゲート
+- [実装計画（IMPLEMENTATION_PLAN.md）](ROUNDS_RWF_Portable/IMPLEMENTATION_PLAN.md) — フェーズ計画と決定事項
+- [テスト結果（TEST_RESULTS.md）](ROUNDS_RWF_Portable/TEST_RESULTS.md) — 検証済み範囲と未検証項目
+
+## 状態と注意
+
+- プラットフォーム層のロジックは自動テスト（27件）で検証済み。ただし **実ゲームでの起動・オンライン対戦は検証中** のため、表示されるハッシュやログ（`BepInEx/LogOutput.log`）でエラー確認をしながら使ってください
+- 参加者全員が同じ構成（同じハッシュ）でないとマルチで同期がずれます
+- パックを共有するときは `BepInEx/LogOutput.log` を含めないでください（セッション情報が記録されることがあります）
