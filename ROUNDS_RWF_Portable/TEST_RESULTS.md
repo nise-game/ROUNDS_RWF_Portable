@@ -1,0 +1,369 @@
+# TEST_RESULTS：ロックファイルのプロトタイプ
+
+実施日: 2026-12-10 / 環境: Linux、Python 3.12.3、bash、PowerShell 7.7.1（検証用に一時フォルダへ展開した Linux 版）
+
+`rwfp_next/` を `/tmp` に複製し、その複製の上で実行した。`rwfp2/` と納品側の `rwfp_next/` には、試験で入れた mod を残していない。
+ログは実行結果をそのまま貼った（省いた箇所は各節に明記）。
+
+## 結果のまとめ
+
+| # | 試験 | 結果 |
+|---|---|---|
+| 1 | ロック生成と、直後の照合 | 成功 |
+| 2 | モジュールを 1 つ削除して `ensure.py` で検出 | 成功 |
+| 3 | 通信を切って `--fix` | **復旧は失敗（想定どおり）**。失敗理由と、取得する予定だった URL を表示し、終了コード 1 |
+| 4 | 通信ありで `--fix` | 成功。Thunderstore から取り直し、sha256 が一致し、`profile_hash_v2` も元に戻った |
+| 5 | DLL の改変・余分な mod の検出と `--fix` | 成功。改変は復旧。余分は表示だけ（仕様） |
+| 6 | コアの DLL 改変 | 検出は成功。**自動では直せない**（仕様。コアは取り直せる zip の URL が無いため） |
+| 7 | P0: `modules/` に無い依存の警告 | 成功。sh・ps1・`list_mods.py` の 3 つとも警告。修正前は sh と `list_mods.py` とも出なかった |
+| 8 | 壊れた構成でのロック生成、URL を書き換えたロック | どちらも拒否（終了コード 1 と 2） |
+| 9 | `tests/test_tools.py`（通信なし） | 9 件すべて成功 |
+
+## 確認できていないこと
+
+- **Windows と PowerShell 5.1 では動かしていない。** `sync_modules.ps1` は Linux 上の PowerShell 7.7.1 で動かし、sh 版と展開結果・状態ファイルが同じになることだけを確かめた。フレンドの Windows が使うのは 5.1。
+- **ゲームは起動していない。** 試験に使った mod が ROUNDS で動くかどうかは分からない。DuctTape は「patchers を持つ mod」の例として取り込んだだけで、RWFP での動作検証ではない。
+- `install.*` と `play.*` は、Steam と ROUNDS が無いので実行していない。
+- Thunderstore から取り直せることを確かめたのは PlayerJumpPatch 0.0.2 の 1 つだけ。
+
+## 1. ロック生成
+
+準備として `add_mod.py` で `Pykess/PlayerJumpPatch` と `kieron_exe/DuctTape` を取り込み、`sync_modules.sh` を実行した（ログは省略）。
+
+```console
+$ python3 tools/lockfile.py
+ロックファイルを書きました: /tmp/rwfp_work.etl8/sb/profile.lock.json
+  [コア] BepInEx@5.4.19.0
+  [コア] MMHook@1.0.0
+  [コア] RoundsJPSettings@1.0.0
+  [コア] RoundsWithFriends@3.0.10
+  [コア] UnboundLib@4.2.7
+  Pykess-PlayerJumpPatch@0.0.2  中身 740306ff3218  https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/
+  kieron_exe-DuctTape@1.1.1  中身 dec043df4638  https://thunderstore.io/package/download/kieron_exe/DuctTape/1.1.1/
+Profile:    2a8f8946511a (有効 2 個)
+Profile v2: 5a2d2ad2adc4 (コアと中身を含む)
+[終了コード 0]
+
+$ python3 tools/ensure.py
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+不足・不一致・余分はありません。
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 5a2d2ad2adc4
+[終了コード 0]
+
+$ head -c 300 profile.lock.json; echo; python3 -c "import json;[print(m[\"name\"],m[\"source\"],m[\"download_url\"],len(m[\"files\"])) for m in json.load(open(\"profile.lock.json\"))[\"modules\"]]"
+{
+  "lock_version": 1,
+  "profile_hash": "2a8f8946511ac596ea7f4ae097c7beaa0cb06f5160ac4fc304272be10b7eb95d",
+  "profile_hash_v2": "5a2d2ad2adc46f586844b9b7b25c66b026f840facf1b1a0b7c920de586c90813",
+  "core": [
+    {
+      "name": "BepInEx",
+      "version": "5.4.19.0",
+      "source": "https://githu
+Pykess-PlayerJumpPatch https://thunderstore.io/c/rounds/p/Pykess/PlayerJumpPatch/v/0.0.2/ https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/ 4
+kieron_exe-DuctTape https://thunderstore.io/c/rounds/p/kieron_exe/DuctTape/v/1.1.1/ https://thunderstore.io/package/download/kieron_exe/DuctTape/1.1.1/ 13
+[終了コード 0]
+```
+
+## 2. 1 つ削除して検出
+
+```console
+$ rm -r modules/Pykess-PlayerJumpPatch
+[終了コード 0]
+
+$ python3 tools/ensure.py
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不足] Pykess-PlayerJumpPatch: modules/ に無い
+  計: 不足 1 / 不一致 0 / 余分 0
+
+直し方（今は何も変えていません。「取り直す」「追記」は --fix で実行）:
+  Pykess-PlayerJumpPatch: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/ から取り直す
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 96aef4d5a148
+[終了コード 1]
+```
+
+## 3. 通信できない状態で復旧（失敗する場合）
+
+`unshare -rn` で、このコマンドだけネットワークを切った。
+
+```console
+$ unshare -rn python3 tools/ensure.py --fix
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不足] Pykess-PlayerJumpPatch: modules/ に無い
+  計: 不足 1 / 不一致 0 / 余分 0
+
+修復 (--fix):
+  取得: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/
+    失敗: Pykess-PlayerJumpPatch: 取得できませんでした（<urlopen error [Errno 101] Network is unreachable>）
+
+修復後の照合:
+  [不足] Pykess-PlayerJumpPatch: modules/ に無い
+  計: 不足 1 / 不一致 0 / 余分 0
+
+残っている違いと、その直し方:
+  Pykess-PlayerJumpPatch: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/ から取り直す
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 96aef4d5a148
+[終了コード 1]
+
+$ ls modules
+README.txt
+kieron_exe-DuctTape
+[終了コード 0]
+```
+
+## 4. 通信できる状態で復旧
+
+```console
+$ python3 tools/ensure.py --fix
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不足] Pykess-PlayerJumpPatch: modules/ に無い
+  計: 不足 1 / 不一致 0 / 余分 0
+
+修復 (--fix):
+  取得: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/
+    復旧: Pykess-PlayerJumpPatch@0.0.2（sha256 一致）
+
+修復後の照合:
+不足・不一致・余分はありません。
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 5a2d2ad2adc4
+[終了コード 0]
+
+$ python3 tools/ensure.py
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+不足・不一致・余分はありません。
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 5a2d2ad2adc4
+[終了コード 0]
+
+$ cat modules/Pykess-PlayerJumpPatch/module.json
+{
+  "name": "Pykess-PlayerJumpPatch",
+  "version": "0.0.2",
+  "source": "https://thunderstore.io/c/rounds/p/Pykess/PlayerJumpPatch/v/0.0.2/",
+  "dependencies": [
+    "BepInEx-BepInExPack_ROUNDS-5.4.1100"
+  ],
+  "compat": "ok",
+  "notes": "tools/ensure.py がロックファイルから復旧"
+}
+[終了コード 0]
+```
+
+## 5. 改変と余分
+
+```console
+$ printf x >> modules/Pykess-PlayerJumpPatch/PlayerJumpPatch.dll; ls modules/Pykess-PlayerJumpPatch
+PlayerJumpPatch.dll
+README.md
+icon.png
+manifest.json
+module.json
+[終了コード 0]
+
+$ mkdir modules/Test-Extra BepInEx/plugins/HandMade; echo a > modules/Test-Extra/a.dll; echo b > BepInEx/plugins/HandMade/b.dll; echo Test-Extra >> profile.txt
+[終了コード 0]
+
+$ python3 tools/ensure.py
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不一致] Pykess-PlayerJumpPatch: 変更: PlayerJumpPatch.dll
+  [余分] Test-Extra: ロックに無いのに有効
+  [余分] BepInEx/plugins/HandMade: 手で置かれたもの
+  計: 不足 0 / 不一致 1 / 余分 2
+
+直し方（今は何も変えていません。「取り直す」「追記」は --fix で実行）:
+  Pykess-PlayerJumpPatch: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/ から取り直す
+  Test-Extra: 自動では消さない。不要なら profile.txt の行頭に # を付ける
+  BepInEx/plugins/HandMade: 自動では消さない。不要なら手で移動する
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 f47510a4ffb9
+[終了コード 1]
+
+$ python3 tools/list_mods.py
+name                    version      compat             profile  source
+kieron_exe-DuctTape     1.1.1        ok                 有効      https://thunderstore.io/c/rounds/p/kieron_exe/DuctTape/v/1.1.1/
+Pykess-PlayerJumpPatch  0.0.2        ok                 有効      https://thunderstore.io/c/rounds/p/Pykess/PlayerJumpPatch/v/0.0.2/
+Test-Extra              unknown      unknown            有効      (module.json なし)
+
+現在の profile.txt のハッシュ: Profile: c48c57f64fad (有効 3 個)
+最後に同期した構成のハッシュ:   2a8f8946511a  （次の play で同期されます）
+[終了コード 0]
+
+$ python3 tools/ensure.py --fix
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不一致] Pykess-PlayerJumpPatch: 変更: PlayerJumpPatch.dll
+  [余分] Test-Extra: ロックに無いのに有効
+  [余分] BepInEx/plugins/HandMade: 手で置かれたもの
+  計: 不足 0 / 不一致 1 / 余分 2
+
+修復 (--fix):
+  取得: https://thunderstore.io/package/download/Pykess/PlayerJumpPatch/0.0.2/
+    元のフォルダは tools/.cache/ensure_backup/Pykess-PlayerJumpPatch.20261210132911278672 に残しました
+    復旧: Pykess-PlayerJumpPatch@0.0.2（sha256 一致）
+  対象外: Test-Extra: 自動では消さない。不要なら profile.txt の行頭に # を付ける
+  対象外: BepInEx/plugins/HandMade: 自動では消さない。不要なら手で移動する
+
+修復後の照合:
+  [余分] Test-Extra: ロックに無いのに有効
+  [余分] BepInEx/plugins/HandMade: 手で置かれたもの
+  計: 不足 0 / 不一致 0 / 余分 2
+
+残っている違いと、その直し方:
+  Test-Extra: 自動では消さない。不要なら profile.txt の行頭に # を付ける
+  BepInEx/plugins/HandMade: 自動では消さない。不要なら手で移動する
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 ca960cec9257
+[終了コード 1]
+
+$ find tools/.cache/ensure_backup -maxdepth 1 -mindepth 1
+tools/.cache/ensure_backup/Pykess-PlayerJumpPatch.20261210132911278672
+[終了コード 0]
+```
+
+## 6. コアの改変
+
+```console
+$ cp BepInEx/plugins/UnboundLib/UnboundLib.dll /tmp/ub.bak; printf x >> BepInEx/plugins/UnboundLib/UnboundLib.dll
+[終了コード 0]
+
+$ python3 tools/ensure.py --fix
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+  [不一致] [コア] UnboundLib: 変更: UnboundLib.dll
+  [余分] Test-Extra: ロックに無いのに有効
+  [余分] BepInEx/plugins/HandMade: 手で置かれたもの
+  計: 不足 0 / 不一致 1 / 余分 2
+
+修復 (--fix):
+  対象外: [コア] UnboundLib: 自動では直せない。パックを配り直してもらう
+  対象外: Test-Extra: 自動では消さない。不要なら profile.txt の行頭に # を付ける
+  対象外: BepInEx/plugins/HandMade: 自動では消さない。不要なら手で移動する
+
+修復後の照合:
+  [不一致] [コア] UnboundLib: 変更: UnboundLib.dll
+  [余分] Test-Extra: ロックに無いのに有効
+  [余分] BepInEx/plugins/HandMade: 手で置かれたもの
+  計: 不足 0 / 不一致 1 / 余分 2
+
+残っている違いと、その直し方:
+  [コア] UnboundLib: 自動では直せない。パックを配り直してもらう
+  Test-Extra: 自動では消さない。不要なら profile.txt の行頭に # を付ける
+  BepInEx/plugins/HandMade: 自動では消さない。不要なら手で移動する
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 bbec0cbe3c2a
+[終了コード 1]
+
+$ mv /tmp/ub.bak BepInEx/plugins/UnboundLib/UnboundLib.dll; rm -r BepInEx/plugins/HandMade modules/Test-Extra; sed -i /Test-Extra/d profile.txt
+[終了コード 0]
+
+$ python3 tools/ensure.py
+照合: /tmp/rwfp_work.etl8/sb/profile.lock.json（コア 5 / モジュール 2）
+不足・不一致・余分はありません。
+
+Profile v2: ロック 5a2d2ad2adc4 / 実物 5a2d2ad2adc4
+[終了コード 0]
+```
+
+## 7. P0：modules/ に無い依存の警告
+
+`RS_Mind-VanillaMapObjects` を `--no-deps` で取り込み、依存の `olavim-MapsExtended` が無い状態を作った（取り込みのログと、比較用ファイルを保存する行は省略）。
+
+```console
+$ echo RS_Mind-VanillaMapObjects >> profile.txt
+[終了コード 0]
+
+$ bash tools/sync_modules.sh
+注意: 「RS_Mind-VanillaMapObjects」は「olavim-MapsExtended-1.4.2」を必要としますが、modules/ にありません（パックを配った人に確認してください）
+Profile: c8b6049f62c5 (有効 3 個)
+  Pykess-PlayerJumpPatch@0.0.2
+  RS_Mind-VanillaMapObjects@1.1.0
+  kieron_exe-DuctTape@1.1.1
+[終了コード 0]
+
+$ /tmp/rwfp_work.etl8/pwsh/pwsh -NoProfile -File tools/sync_modules.ps1
+注意: 「RS_Mind-VanillaMapObjects」は「olavim-MapsExtended-1.4.2」を必要としますが、modules/ にありません（パックを配った人に確認してください）
+Profile: c8b6049f62c5 (有効 3 個)
+  Pykess-PlayerJumpPatch@0.0.2
+  RS_Mind-VanillaMapObjects@1.1.0
+  kieron_exe-DuctTape@1.1.1
+[終了コード 0]
+
+$ find BepInEx/plugins BepInEx/patchers -type f ! -name .platform_state.txt -exec sha256sum {} + | sort | diff - /tmp/tree_sh.txt && echo 展開結果は同じ; diff <(grep -v synced_at BepInEx/plugins/.platform_state.txt) <(grep -v synced_at /tmp/state_sh.txt) && echo 状態ファイルは同じ
+展開結果は同じ
+状態ファイルは同じ
+[終了コード 0]
+
+$ python3 tools/list_mods.py
+name                       version      compat             profile  source
+kieron_exe-DuctTape        1.1.1        ok                 有効      https://thunderstore.io/c/rounds/p/kieron_exe/DuctTape/v/1.1.1/
+Pykess-PlayerJumpPatch     0.0.2        ok                 有効      https://thunderstore.io/c/rounds/p/Pykess/PlayerJumpPatch/v/0.0.2/
+RS_Mind-VanillaMapObjects  1.1.0        legacy-unboundlib  有効      https://thunderstore.io/c/rounds/p/RS_Mind/VanillaMapObjects/v/1.1.0/
+
+現在の profile.txt のハッシュ: Profile: c8b6049f62c5 (有効 3 個)
+最後に同期した構成のハッシュ:   c8b6049f62c5
+
+注意: 「RS_Mind-VanillaMapObjects」は legacy-unboundlib（旧 UnboundLib 向け）です。動作未検証
+注意: 「RS_Mind-VanillaMapObjects」は「olavim-MapsExtended-1.4.2」を必要としますが modules/ にありません
+[終了コード 0]
+```
+
+修正前のツール（`rwfp2/tools/`）を同じ状態で動かすと、依存の警告は出ない。
+
+```console
+$ cp -r tools /tmp/oldtools_bk; cp "$HOME"/workspace/rwfp2/tools/*.sh "$HOME"/workspace/rwfp2/tools/list_mods.py tools/; bash tools/sync_modules.sh; python3 tools/list_mods.py | tail -4; rm -r tools; mv /tmp/oldtools_bk tools
+Profile: c8b6049f62c5 (有効 3 個)
+  Pykess-PlayerJumpPatch@0.0.2
+  RS_Mind-VanillaMapObjects@1.1.0
+  kieron_exe-DuctTape@1.1.1
+現在の profile.txt のハッシュ: Profile: c8b6049f62c5 (有効 3 個)
+最後に同期した構成のハッシュ:   c8b6049f62c5
+
+注意: 「RS_Mind-VanillaMapObjects」は legacy-unboundlib（旧 UnboundLib 向け）です。動作未検証
+[終了コード 0]
+```
+
+`profile.txt` を空にした後の片付けも sh 版と ps1 版の両方で実行した。どちらも 3 モジュールが消え、コア 4 つのファイルは元と同じだった。
+
+## 8. 不正な構成とロック
+
+```console
+$ echo Nai-Mod >> profile.txt
+[終了コード 0]
+
+$ python3 tools/lockfile.py
+注意: 「RS_Mind-VanillaMapObjects」は legacy-unboundlib（旧 UnboundLib 向け）です。動作未検証
+注意: 「RS_Mind-VanillaMapObjects」は「olavim-MapsExtended-1.4.2」を必要としますが modules/ にありません
+注意: 「Nai-Mod」は profile.txt にありますが modules/ にありません
+エラー: profile.txt にあるのに有効にできないものがあるので、ロックを作りません: Nai-Mod
+[終了コード 1]
+
+$ sed -i /Nai-Mod/d profile.txt; sed "s#https://thunderstore.io/package#https://evil.example/package#" profile.lock.json > bad.json
+[終了コード 0]
+
+$ python3 tools/ensure.py --lock bad.json
+エラー: Pykess-PlayerJumpPatch の download_url が Thunderstore のものではありません
+[終了コード 2]
+
+$ find . -name __pycache__
+[終了コード 0]
+```
+
+## 9. 回帰テスト
+
+```console
+$ python3 tests/test_tools.py
+.........
+----------------------------------------------------------------------
+Ran 9 tests in 0.090s
+
+OK
+```
+
+上のほか、取得した中身の sha256 が違うときに置き換えないこと、`../` を含む zip を拒むこと、`profile_hash_v2` が固定の見本（シェルの `sha256sum` で別に計算した値）と一致することを確かめている。
+
+## 途中で見つけて直したこと
+
+- BepInEx に `bbepis-BepInExPack`・`BepInEx-BepInExPack` という別名で依存する mod がある（最新版で計 14 件の依存）。そのまま警告すると誤報になるため、例外に入れた。
+- `lockfile.py` と `ensure.py` は他のツールを import するので、パックに `__pycache__` ができた。作らないようにした。

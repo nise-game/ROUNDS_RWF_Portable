@@ -125,13 +125,24 @@ foreach ($name in $requested) {
 }
 
 # --- 依存チェック（警告のみ） -------------------------------------------
+# modules/ に無くても警告しない依存（土台が提供するもの、その別名、旧 UnboundLib）。
+# tools/sync_modules.sh と tools/list_mods.py にも同じ一覧がある。変えるときは 3 つとも直すこと。
+$NotInModulesOk = @(
+    'BepInEx-BepInExPack_ROUNDS', 'BepInEx-BepInExPack', 'bbepis-BepInExPack',
+    'olavim-RoundsWithFriends', 'willis81808-MMHook', 'Bknibb-UnboundLib_Bknibb',
+    'willis81808-UnboundLib', 'olavim-UnboundLib'
+)
 foreach ($name in $names) {
     foreach ($dep in (Get-JsonDeps (Join-Path (Join-Path $Modules $name) 'module.json'))) {
         if (-not $dep) { continue }
         $i = $dep.LastIndexOf('-')
         $depmod = if ($i -ge 0) { $dep.Substring(0, $i) } else { $dep }
-        if ((Test-Path -LiteralPath (Join-Path $Modules $depmod) -PathType Container) -and -not $deployed.ContainsKey($depmod)) {
-            Write-Warn "「$name」は「$depmod」を必要としますが、profile.txt で有効になっていません"
+        if (Test-Path -LiteralPath (Join-Path $Modules $depmod) -PathType Container) {
+            if (-not $deployed.ContainsKey($depmod)) {
+                Write-Warn "「$name」は「$depmod」を必要としますが、profile.txt で有効になっていません"
+            }
+        } elseif ($NotInModulesOk -notcontains $depmod) {
+            Write-Warn "「$name」は「$dep」を必要としますが、modules/ にありません（パックを配った人に確認してください）"
         }
     }
 }

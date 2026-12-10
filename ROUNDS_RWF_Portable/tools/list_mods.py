@@ -11,8 +11,16 @@ import json
 import os
 import sys
 
+sys.dont_write_bytecode = True  # 配布するパックに __pycache__ を残さない
+from add_mod import BASE_PROVIDED, LEGACY_UNBOUNDLIB
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER = ".deployed_by_platform"
+
+# modules/ に無くても警告しない依存。土台が提供するもの、その別名、旧 UnboundLib（compat 側で扱う）。
+# tools/sync_modules.sh / .ps1 にも同じ一覧がある。変えるときは 3 つとも直すこと。
+NOT_IN_MODULES_OK = set(BASE_PROVIDED) | LEGACY_UNBOUNDLIB | {
+    "Bknibb-UnboundLib_Bknibb", "BepInEx-BepInExPack", "bbepis-BepInExPack"}
 
 
 def read_module_json(path):
@@ -43,13 +51,54 @@ def profile_hash(keys):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def module_names(root):
+    modules = os.path.join(root, "modules")
+    return [d for d in (os.listdir(modules) if os.path.isdir(modules) else [])
+            if os.path.isdir(os.path.join(modules, d)) and not d.startswith(".")]
+
+
+def module_version(path):
+    return (read_module_json(path) or {}).get("version") or "unknown"
+
+
+def active_modules(root):
+    """sync と同じ規則で「実際に展開される」モジュール名と、注意の一覧を返す。"""
+    modules = os.path.join(root, "modules")
+    plugins = os.path.join(root, "BepInEx", "plugins")
+    enabled = profile_entries(os.path.join(root, "profile.txt"))
+    mods = module_names(root)
+    names, problems = [], []
+    for n in enabled:
+        if not valid_name(n):
+            problems.append(f"「{n}」はモジュール名として使えません")
+            continue
+        if n not in mods:
+            problems.append(f"「{n}」は profile.txt にありますが modules/ にありません")
+            continue
+        dst = os.path.join(plugins, n)
+        if os.path.exists(dst) and not os.path.isfile(os.path.join(dst, MARKER)):
+            problems.append(f"「{n}」は BepInEx/plugins の手動フォルダと名前が重なるため展開されません")
+            continue
+        names.append(n)
+        meta = read_module_json(os.path.join(modules, n)) or {}
+        if meta.get("compat") == "legacy-unboundlib":
+            problems.append(f"「{n}」は legacy-unboundlib（旧 UnboundLib 向け）です。動作未検証")
+        for dep in meta.get("dependencies", []):
+            dm = dep.rpartition("-")[0]
+            if dm in mods:
+                if dm not in enabled:
+                    problems.append(f"「{n}」は「{dm}」を必要としますが profile.txt で無効です")
+            elif dm not in NOT_IN_MODULES_OK:
+                problems.append(f"「{n}」は「{dep}」を必要としますが modules/ にありません")
+    return names, problems
+
+
 def main():
     modules = os.path.join(ROOT, "modules")
     plugins = os.path.join(ROOT, "BepInEx", "plugins")
     enabled = profile_entries(os.path.join(ROOT, "profile.txt"))
 
-    mods = sorted((d for d in (os.listdir(modules) if os.path.isdir(modules) else [])
-                   if os.path.isdir(os.path.join(modules, d)) and not d.startswith(".")), key=str.lower)
+    mods = sorted(module_names(ROOT), key=str.lower)
     rows = []
     for d in mods:
         meta = read_module_json(os.path.join(modules, d)) or {}
@@ -64,27 +113,8 @@ def main():
     else:
         print("modules/ にモジュールはありません。")
 
-    # sync と同じ規則で「実際に展開される」もの
-    keys, problems = [], []
-    for n in enabled:
-        if not valid_name(n):
-            problems.append(f"「{n}」はモジュール名として使えません")
-            continue
-        if n not in mods:
-            problems.append(f"「{n}」は profile.txt にありますが modules/ にありません")
-            continue
-        dst = os.path.join(plugins, n)
-        if os.path.exists(dst) and not os.path.isfile(os.path.join(dst, MARKER)):
-            problems.append(f"「{n}」は BepInEx/plugins の手動フォルダと名前が重なるため展開されません")
-            continue
-        meta = read_module_json(os.path.join(modules, n)) or {}
-        keys.append(f"{n}@{meta.get('version') or 'unknown'}")
-        if meta.get("compat") == "legacy-unboundlib":
-            problems.append(f"「{n}」は legacy-unboundlib（旧 UnboundLib 向け）です。動作未検証")
-        for dep in meta.get("dependencies", []):
-            dm = dep.rpartition("-")[0]
-            if dm in mods and dm not in enabled:
-                problems.append(f"「{n}」は「{dm}」を必要としますが profile.txt で無効です")
+    names, problems = active_modules(ROOT)
+    keys = [f"{n}@{module_version(os.path.join(modules, n))}" for n in names]
 
     h = profile_hash(keys)
     print()

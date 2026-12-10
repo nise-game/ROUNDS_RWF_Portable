@@ -114,12 +114,24 @@ for name in "${requested[@]}"; do
 done
 
 # --- 依存チェック（警告のみ） -------------------------------------------
+# modules/ に無くても警告しない依存（土台が提供するもの、その別名、旧 UnboundLib）。
+# tools/sync_modules.ps1 と tools/list_mods.py にも同じ一覧がある。変えるときは 3 つとも直すこと。
+not_in_modules_ok() {
+  case "$1" in
+    BepInEx-BepInExPack_ROUNDS|BepInEx-BepInExPack|bbepis-BepInExPack) return 0;;
+    olavim-RoundsWithFriends|willis81808-MMHook|Bknibb-UnboundLib_Bknibb) return 0;;
+    willis81808-UnboundLib|olavim-UnboundLib) return 0;;
+  esac
+  return 1
+}
 for name in "${names[@]}"; do
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
     depmod="${dep%-*}"
-    if [ -d "$MODULES/$depmod" ] && [ -z "${deployed[$depmod]:-}" ]; then
-      warn "「$name」は「$depmod」を必要としますが、profile.txt で有効になっていません"
+    if [ -d "$MODULES/$depmod" ]; then
+      [ -n "${deployed[$depmod]:-}" ] || warn "「$name」は「$depmod」を必要としますが、profile.txt で有効になっていません"
+    elif ! not_in_modules_ok "$depmod"; then
+      warn "「$name」は「$dep」を必要としますが、modules/ にありません（パックを配った人に確認してください）"
     fi
   done < <(json_deps "$MODULES/$name/module.json")
 done

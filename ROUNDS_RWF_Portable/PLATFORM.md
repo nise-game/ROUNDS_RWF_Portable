@@ -19,7 +19,9 @@ RWF Portable/
 ├─ tools/
 │   ├─ sync_modules.sh / sync_modules.ps1 …… 同期（play 時に実行。bash / PowerShell のみ）
 │   ├─ add_mod.py …… 管理者用: Thunderstore の URL から mod を取り込む（Python 3）
-│   └─ list_mods.py …… 管理者用: 一覧とハッシュの表示（Python 3）
+│   ├─ list_mods.py …… 管理者用: 一覧とハッシュの表示（Python 3）
+│   ├─ lockfile.py …… 管理者用: 構成をロックファイルに書き出す（Python 3）
+│   └─ ensure.py …… 管理者用: ロックファイルと実物を比べて直す（Python 3）
 └─ BepInEx/
     ├─ plugins/
     │   ├─ RoundsWithFriends / UnboundLib / MMHook / RoundsJPSettings ← 土台（コア）。常に有効・同期は触らない
@@ -47,7 +49,7 @@ Profile: 566cef710c3d (有効 1 個)
 
 - 名前は大文字小文字まで正確に書いてください（Linux では区別されます）。
 - `modules/` に無い名前や、コアと同じ名前を書いた場合は「注意:」と表示されて無視されます。
-- 有効にした mod が別の mod を必要としているのに、その mod が無効のときも「注意:」が出ます。
+- 有効にした mod が別の mod を必要としているのに、その mod が無効のとき、または `modules/` に無いときも「注意:」が出ます。
 
 ## 全員が同じ構成か確かめる（プロファイルハッシュ）
 
@@ -56,7 +58,45 @@ Profile: 566cef710c3d (有効 1 個)
 - ハッシュは「実際に有効になったモジュールの `名前@版`」から作ります。profile.txt の並び順やコメントは関係しません。
 - 計算方法: 有効モジュールの `名前@版`（module.json が無いものは版 `unknown`）を序数順（バイト順）に並べ、各行の末尾に改行（LF）を付けて連結した UTF-8 文字列の SHA-256。有効 0 個なら空文字列の SHA-256（`e3b0c44298fc`）。
 - bash 版・PowerShell 版・list_mods.py は同じ計算をするので、Windows と Steam Deck の間でも比べられます。
-- コア 4 つと BepInEx 本体はハッシュに含まれません（パック自体の版は README_ja.txt で合わせてください）。
+- コア 4 つと BepInEx 本体、ファイルの中身はハッシュに含まれません。これらも含む `profile_hash_v2` は次の節を参照してください。
+
+## ロックファイル（プロトタイプ・管理者用）
+
+`profile.lock.json` は、いまの構成を「どこから取った、どの版の、どの中身か」まで記録したファイルです。Python 3 が必要で、play のときには使いません。
+
+```
+python3 tools/lockfile.py      # いまの構成を profile.lock.json に書く
+python3 tools/ensure.py        # ロックと実物を比べる（何も変えない）
+python3 tools/ensure.py --fix  # 不足・不一致のモジュールを Thunderstore から取り直す
+```
+
+- `ensure.py` の終了コードは、0 が一致、1 が違いあり、2 がロックファイルの異常です。
+- `--fix` は、取り直した中身の sha256 がロックと一致したときだけ置き換えます。元のフォルダは `tools/.cache/ensure_backup/` に残ります。
+- 余分なものは表示するだけで消しません。コアと、入手元 URL の無いモジュールは自動では直せません。
+- `modules/` の中身を変えたら（更新・追加・削除）、ロックを作り直してください。
+
+`profile_hash_v2` の計算方法（どれも UTF-8、行末は LF、並びは序数順）:
+
+1. ファイルごとに `<sha256>  <相対パス>`（空白 2 つ、区切りは `/`）の行を作り、パス順に並べて連結し、SHA-256 を取る。これが中身ハッシュ。
+   - モジュールでは `module.json`・`extra/`・`config/` を除く。`Thumbs.db`・`desktop.ini`・`.DS_Store` はどこにあっても除く。
+2. 次の行を連結して SHA-256 を取る。core と module は、それぞれの中で並べる。
+
+```
+rwfp-profile-hash-v2
+core <名前>@<版> <中身ハッシュ>      … BepInEx（core フォルダ）とコア 4 つ
+module <名前>@<版> <中身ハッシュ>    … 有効なモジュール
+```
+
+`BepInEx/plugins` や `patchers` に手で置いたものは、読み込まれますがハッシュには入りません。`lockfile.py` と `ensure.py` が警告します。
+
+## ゲーム内検証（参加前）【設計決定・未実装】
+
+2026-12-10 本人決定：マッチング時のプロファイル「解決」は **検証のみ** とし、**参加する前に** 行う。構成を自動で揃えること（mod の動的ロード／アンロード）はしない（BepInEx のアセンブリは起動時ロードで、後から外せないため。切替は従来どおりランチャー＋再起動）。
+
+- 常駐コアプラグイン（BepInEx）が起動時に自機のプロファイルハッシュを計算する（計算方法は上記ハッシュ節と同一にすること）。
+- ホストはルームのカスタムプロパティに自機のハッシュを公開する（ロビーのルーム一覧から見えるよう `CustomRoomPropertiesForLobby` に含める）。
+- 参加側はルーム一覧の時点でハッシュを比較し、 **不一致なら警告を表示して参加を止める** （参加してから気づく形にはしない）。
+- 検証が機能するには、全員がこのコアプラグイン入りのパックを使っている必要がある。
 
 ## 管理者向け: Thunderstore の URL で mod を足す
 
