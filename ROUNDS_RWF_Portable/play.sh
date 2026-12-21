@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-exec bash "$(dirname "${BASH_SOURCE[0]}")/scripts/rwf.sh" play
+exec bash "$(dirname "${BASH_SOURCE[0]}")/scripts/rwf.sh" play "$@"
