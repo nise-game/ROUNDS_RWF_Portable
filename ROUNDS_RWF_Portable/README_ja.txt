@@ -55,7 +55,7 @@ Linux:   bash uninstall.sh を実行して、Steam の起動オプションも�
 - UnboundLib 4.2.7（Bknibb 版・ROUNDS v1.1.2 対応 https://github.com/Bknibb/UnboundLib）
     MMHook（MMHOOK_Assembly-CSharp.dll）と Octokit.dll は UnboundLib 4.2.7 に同梱のもの
 - RoundsWithFriends 3.0.10（Bknibb 版・ROUNDS v1.1.2 対応 https://github.com/Bknibb/RoundsWithFriends）
-- RoundsJPSettings 1.0.0（自作。ソースは source\RoundsJPSettings）
+- RoundsJPSettings 1.1.0（自作。ソースは source\RoundsJPSettings）
 
 ※ Thunderstore にある元の UnboundLib 3.x / RoundsWithFriends 2.2.2 / MMHook 1.0.0 は
   現行版 ROUNDS では動きません（メニューで文字が消えて操作できなくなります）。
