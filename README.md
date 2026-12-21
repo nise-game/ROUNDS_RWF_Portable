@@ -4,6 +4,13 @@ ROUNDS（Steam）に **RoundsWithFriends（RWF）と日本語化を同梱した�
 
 さらに、追加の mod を **URL を入れるだけで取り込み、`profile.txt` で出し入れできる**プラットフォーム層を備えています。
 
+## ダウンロード
+
+[![Download for Linux](https://img.shields.io/badge/%E2%AC%87%20Download-Linux%20%2F%20Steam%20Deck-2ea44f?style=for-the-badge)](https://github.com/nise-game/ROUNDS_RWF_Portable/releases/latest/download/RWFP-linux.zip)
+[![Download for Windows](https://img.shields.io/badge/%E2%AC%87%20Download-Windows-0969da?style=for-the-badge)](https://github.com/nise-game/ROUNDS_RWF_Portable/releases/latest/download/RWFP-windows.zip)
+
+zipを展開して `ROUNDS_RWF_Portable` フォルダを開き、最初に一度だけ `install.sh`（Linux / Steam Deck）/ `install.bat`（Windows）を実行してください。以後は `play.sh` / `play.bat` でmod入りROUNDSが起動します。
+
 ## 特徴
 
 - **マネージャ不要・ポータブル** ：フレンド側の追加インストールはなし。パックを配って `play` するだけ
