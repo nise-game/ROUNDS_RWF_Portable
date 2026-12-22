@@ -39,7 +39,7 @@ namespace RoundsJPSettings
     {
         public const string ModId = "local.rounds.jpsettings";
         public const string ModName = "RoundsJPSettings";
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
 
         internal const int MaxPicks = 5;
         internal const int MaxDraws = 20;
@@ -341,8 +341,10 @@ namespace RoundsJPSettings
     }
 
     // =====================================================================
-    //  ロビーのルールパネル (v1.2.0 改修)
+    //  ロビーのルールパネル (v1.2.0 改修 / v1.2.1 描画カメラ統一)
     //  RWF のロビー (ローカル / オンライン) および決着画面が開いている間だけ画面右上に表示する。
+    //  ROUNDS 本体の ForceCameraAspectRatio (16:9 レターボックス) 外帯へ描画して
+    //  バックバッファ焼き付きが残るのを防ぐため、本体 UI と同じ ScreenSpaceCamera で描画する。
     //  上部タブで「共通ルール／チーム別ルール」を切り替え、チーム別では全チームを列で一覧表示する。
     //  各チームの値は独立してそのまま使い、共通値と同じにしても上書き解除にならない。
     // =====================================================================
@@ -394,6 +396,9 @@ namespace RoundsJPSettings
         private static CanvasGroup canvasGroup;
         private static RectTransform panelRect;
         private static TMP_FontAsset cachedLatin;
+        private static Camera boundCamera;
+        private static int panelLayer = 0;
+        private static int loggedCameraId = 0;
 
         private static Button commonTabBtn;
         private static Image commonTabBg;
@@ -465,6 +470,143 @@ namespace RoundsJPSettings
             }
         }
 
+        private static Canvas FindReferenceCanvas()
+        {
+            if (MainMenuHandler.instance != null)
+            {
+                Transform t = MainMenuHandler.instance.transform.Find("Canvas");
+                if (t != null)
+                {
+                    Canvas c = t.GetComponent<Canvas>();
+                    if (c != null && c.renderMode == RenderMode.ScreenSpaceCamera && c.worldCamera != null)
+                    {
+                        return c;
+                    }
+                }
+            }
+            if (UIHandler.instance != null)
+            {
+                Canvas c = UIHandler.instance.GetComponentInParent<Canvas>();
+                if (c != null && c.renderMode == RenderMode.ScreenSpaceCamera && c.worldCamera != null)
+                {
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        private static Camera FindUiCamera(out Canvas refCanvas)
+        {
+            refCanvas = FindReferenceCanvas();
+            if (refCanvas != null && refCanvas.worldCamera != null && refCanvas.worldCamera.isActiveAndEnabled)
+            {
+                return refCanvas.worldCamera;
+            }
+            if (MainCam.instance != null)
+            {
+                Camera c = MainCam.instance.cam != null ? MainCam.instance.cam : MainCam.instance.GetComponent<Camera>();
+                if (c != null && c.isActiveAndEnabled) return c;
+            }
+            GameObject camGo = GameObject.Find("MainCamera");
+            if (camGo != null)
+            {
+                Camera c = camGo.GetComponent<Camera>();
+                if (c != null && c.isActiveAndEnabled) return c;
+            }
+            if (Camera.main != null && Camera.main.isActiveAndEnabled)
+            {
+                return Camera.main;
+            }
+            return null;
+        }
+
+        private static int ChooseLayer(Camera cam, Canvas refCanvas)
+        {
+            if (refCanvas != null)
+            {
+                int refLayer = refCanvas.gameObject.layer;
+                if (refLayer >= 0 && refLayer < 32 && (cam.cullingMask & (1 << refLayer)) != 0)
+                {
+                    return refLayer;
+                }
+            }
+            int uiLayer = LayerMask.NameToLayer("UI");
+            if (uiLayer >= 0 && uiLayer < 32 && (cam.cullingMask & (1 << uiLayer)) != 0)
+            {
+                return uiLayer;
+            }
+            if ((cam.cullingMask & 1) != 0) return 0;
+            for (int i = 0; i < 32; i++)
+            {
+                if ((cam.cullingMask & (1 << i)) != 0) return i;
+            }
+            return 0;
+        }
+
+        private static void SetLayerRecursively(Transform root, int layer)
+        {
+            if (root == null) return;
+            root.gameObject.layer = layer;
+            for (int i = 0; i < root.childCount; i++)
+            {
+                SetLayerRecursively(root.GetChild(i), layer);
+            }
+        }
+
+        private static void BindCamera(Camera cam, Canvas refCanvas)
+        {
+            if (canvasComp == null || cam == null) return;
+            if (canvasComp.renderMode != RenderMode.ScreenSpaceCamera)
+            {
+                canvasComp.renderMode = RenderMode.ScreenSpaceCamera;
+            }
+            if (canvasComp.worldCamera != cam)
+            {
+                canvasComp.worldCamera = cam;
+            }
+            float minDist = cam.nearClipPlane + 0.5f;
+            float maxDist = cam.farClipPlane - 0.5f;
+            float desiredDist = refCanvas != null ? refCanvas.planeDistance : 100f;
+            float dist = maxDist > minDist ? Mathf.Clamp(desiredDist, minDist, maxDist) : (cam.nearClipPlane + cam.farClipPlane) * 0.5f;
+            if (!Mathf.Approximately(canvasComp.planeDistance, dist))
+            {
+                canvasComp.planeDistance = dist;
+            }
+            string targetSorting = SortingLayer.NameToID("MostFront") != 0
+                ? "MostFront"
+                : (refCanvas != null ? refCanvas.sortingLayerName : "Default");
+            if (canvasComp.sortingLayerName != targetSorting)
+            {
+                canvasComp.sortingLayerName = targetSorting;
+            }
+            if (canvasComp.sortingOrder != 500)
+            {
+                canvasComp.sortingOrder = 500;
+            }
+            AdditionalCanvasShaderChannels need = AdditionalCanvasShaderChannels.TexCoord1 | AdditionalCanvasShaderChannels.TexCoord2;
+            if ((canvasComp.additionalShaderChannels & need) != need)
+            {
+                canvasComp.additionalShaderChannels |= need;
+            }
+
+            int targetLayer = ChooseLayer(cam, refCanvas);
+            if (boundCamera != cam || panelLayer != targetLayer)
+            {
+                boundCamera = cam;
+                panelLayer = targetLayer;
+                SetLayerRecursively(canvasGo.transform, panelLayer);
+                int camId = cam.GetInstanceID();
+                if (camId != loggedCameraId)
+                {
+                    loggedCameraId = camId;
+                    UnityEngine.Debug.Log("[RoundsJPSettings] ルールパネル描画カメラ設定: " + cam.name
+                        + " rect=" + cam.rect + " layer=" + panelLayer
+                        + " sortingLayer=" + canvasComp.sortingLayerName + " order=" + canvasComp.sortingOrder
+                        + " planeDistance=" + canvasComp.planeDistance);
+                }
+            }
+        }
+
         private static void SetVisible(bool visible)
         {
             if (canvasGo == null) return;
@@ -481,8 +623,16 @@ namespace RoundsJPSettings
             }
             else
             {
+                // worldCamera が未設定だと Unity が ScreenSpaceOverlay にフォールバックし、
+                // ForceCameraAspectRatio のレターボックス外帯に焼き付きが残るため表示しない
+                if (canvasComp == null || canvasComp.renderMode != RenderMode.ScreenSpaceCamera
+                    || canvasComp.worldCamera == null || !canvasComp.worldCamera.isActiveAndEnabled)
+                {
+                    SetVisible(false);
+                    return;
+                }
                 if (!canvasGo.activeSelf) canvasGo.SetActive(true);
-                if (canvasComp != null && !canvasComp.enabled) canvasComp.enabled = true;
+                if (!canvasComp.enabled) canvasComp.enabled = true;
                 if (canvasGroup != null)
                 {
                     canvasGroup.alpha = 1f;
@@ -705,7 +855,15 @@ namespace RoundsJPSettings
                     }
                     return;
                 }
-                if (canvasGo == null) Build();
+                Canvas refCanvas;
+                Camera cam = FindUiCamera(out refCanvas);
+                if (cam == null)
+                {
+                    SetVisible(false);
+                    return;
+                }
+                if (canvasGo == null) Build(cam, refCanvas);
+                else BindCamera(cam, refCanvas);
                 SetVisible(true);
 
                 bool host = Plugin.IsHostOrOffline();
@@ -966,6 +1124,7 @@ namespace RoundsJPSettings
                     teamCells.Add(cell);
                 }
             }
+            SetLayerRecursively(teamGridGo.transform, panelLayer);
         }
 
         private static TMP_FontAsset LatinFont()
@@ -1085,15 +1244,17 @@ namespace RoundsJPSettings
             return go;
         }
 
-        private static void Build()
+        private static void Build(Camera cam, Canvas refCanvas)
         {
             TMP_FontAsset latin = LatinFont();
             cachedLatin = latin;
 
             canvasGo = new GameObject("RoundsJPSettings_LobbyRules");
+            canvasGo.SetActive(false);
             UnityEngine.Object.DontDestroyOnLoad(canvasGo);
             canvasComp = canvasGo.AddComponent<Canvas>();
-            canvasComp.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvasComp.renderMode = RenderMode.ScreenSpaceCamera;
+            canvasComp.worldCamera = cam;
             canvasComp.sortingOrder = 500;
             CanvasScaler scaler = canvasGo.AddComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
@@ -1191,6 +1352,9 @@ namespace RoundsJPSettings
             hostNote.color = new Color(0.85f, 0.85f, 0.85f, 0.85f);
             Shrink(hostNote, 19f);
             hostNote.gameObject.SetActive(false);
+
+            boundCamera = null;
+            BindCamera(cam, refCanvas);
         }
     }
 
