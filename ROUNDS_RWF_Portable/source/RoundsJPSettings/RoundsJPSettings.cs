@@ -26,6 +26,7 @@ using UnboundLib.GameModes;
 using UnboundLib.Networking;
 using UnboundLib.Utils.UI;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace RoundsJPSettings
@@ -38,7 +39,7 @@ namespace RoundsJPSettings
     {
         public const string ModId = "local.rounds.jpsettings";
         public const string ModName = "RoundsJPSettings";
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
 
         internal const int MaxPicks = 5;
         internal const int MaxDraws = 20;
@@ -62,7 +63,9 @@ namespace RoundsJPSettings
         internal static ConfigEntry<bool> LobbyPanelConfig;
         internal static ConfigEntry<bool> HideLinksConfig;
 
-        // チームごとの上書き (形式は TeamRules.Encode を参照)。空なら全チームが上の共通値を使う
+        // チーム別ルールを使うか (false = 全チーム共通ルール)
+        internal static ConfigEntry<bool> UseTeamRulesConfig;
+        // チームごとのルール (形式は TeamRules.Encode を参照)
         internal static ConfigEntry<string> TeamOverridesConfig;
 
         private void Awake()
@@ -77,13 +80,23 @@ namespace RoundsJPSettings
             TranslateConfig = Config.Bind("Language", "TranslateToJapanese", true, "RWF / UnboundLib の英語表示を日本語にする");
             LobbyPanelConfig = Config.Bind("Lobby", "ShowRulesPanel", true, "ロビー (試合開始前) にルールパネルを出す。ホストはここで設定を変えられる");
             HideLinksConfig = Config.Bind("Lobby", "HideCommunityLinks", true, "UnboundLib が画面右下に出す Discord / Thunderstore のリンクを消す (変更は再起動後に反映)");
-            TeamOverridesConfig = Config.Bind("Game", "TeamOverrides", "", "チームごとの上書き。「チーム色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。- は共通値のまま (例 0:2,-,-,3;1:-,-,-,5)。ふつうはロビーのルールパネルで変える");
+            UseTeamRulesConfig = Config.Bind("Game", "UseTeamRules", false, "チーム別ルールを使う (false = 全チーム共通ルール)");
+            TeamOverridesConfig = Config.Bind("Game", "TeamOverrides", "", "チームごとのルール。「チーム色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る (例 0:2,5,2,3;1:1,5,2,5)。ふつうはロビーのルールパネルで変える");
 
             LoadLocalValues();
 
             Harmony harmony = new Harmony(ModId);
             harmony.PatchAll(typeof(Plugin).Assembly);
             TeamRulesPatches.Apply(harmony);
+            FixPatches.Apply(harmony);
+
+            SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            LobbyPanel.HideImmediately();
+            FixPatches.ResetStaleGameOverState();
         }
 
         private void Start()
@@ -94,8 +107,17 @@ namespace RoundsJPSettings
 
             GameModeManager.AddHook(GameModeHooks.HookInitStart, ApplyGameSettings, GameModeHooks.Priority.First);
             GameModeManager.AddHook(GameModeHooks.HookGameStart, ApplyGameSettings, GameModeHooks.Priority.First);
+            GameModeManager.AddHook(GameModeHooks.HookGameStart, HideLobbyPanelHook, GameModeHooks.Priority.First);
+            GameModeManager.AddHook(GameModeHooks.HookBattleStart, HideLobbyPanelHook, GameModeHooks.Priority.First);
+            GameModeManager.AddHook(GameModeHooks.HookPickStart, HideLobbyPanelHook, GameModeHooks.Priority.First);
             GameModeManager.AddHook(GameModeHooks.HookPickStart, PickN.ResetPickQueue, GameModeHooks.Priority.First);
             GameModeManager.AddHook(GameModeHooks.HookPickEnd, PickN.ExtraPicks, GameModeHooks.Priority.First);
+        }
+
+        private static IEnumerator HideLobbyPanelHook(IGameModeHandler gm)
+        {
+            LobbyPanel.HideImmediately();
+            yield break;
         }
 
         private void Update()
@@ -319,130 +341,289 @@ namespace RoundsJPSettings
     }
 
     // =====================================================================
-    //  ロビーのルールパネル
-    //  RWF のロビー (ローカル / オンライン共通の、キャラ選択・準備OK の画面) が開いている間、
-    //  画面右上に今のルールを出す。ホストは ◀ ▶ で変えられ、変えたら全員に送って準備OKを解除する。
-    //  ロビー画面の部品構成に依存しないよう、自分専用の Canvas に作る。
-    //
-    //  いちばん上の「対象のチーム」で、全チーム共通 → ロビーにいる各チーム、と切り替える。
-    //  共通を選んでいる間は共通値、チームを選んでいる間はそのチームだけの値が下の行に出る。
-    //  対象の切り替えは見るだけの操作なので、ホスト以外もできる (自分の画面だけが変わる)。
-    //  行の数はチーム数によらないので、チームが増えてもパネルの大きさは変わらない。
+    //  ロビーのルールパネル (v1.2.0 改修)
+    //  RWF のロビー (ローカル / オンライン) および決着画面が開いている間だけ画面右上に表示する。
+    //  上部タブで「共通ルール／チーム別ルール」を切り替え、チーム別では全チームを列で一覧表示する。
+    //  各チームの値は独立してそのまま使い、共通値と同じにしても上書き解除にならない。
     // =====================================================================
     internal static class LobbyPanel
     {
-        private class Row
+        private class CommonRow
         {
-            public Func<string> value;
-            public Action<int> change; // -1 / +1
-            public Func<bool> canChange; // ボタンを出すか
+            public int rule;
             public TextMeshProUGUI valueText;
             public GameObject buttons;
             public string shown;
         }
 
-        private static readonly Color normalColor = Color.white;
-        private static readonly Color overrideColor = new Color(1f, 0.7f, 0.25f, 1f); // チームだけの値
-
-        private const float RowTop = 70f;
-        private const float RowHeight = 50f;
-
-        private static GameObject canvasGo;
-        private static TextMeshProUGUI hostNote;
-        private static TextMeshProUGUI teamNote;
-        private static string teamNoteShown = "";
-        private static TextMeshProUGUI resetLabel;
-        private static string resetShown = "";
-        private static GameObject resetGo;
-        private static RectTransform panelRect;
-        private static readonly List<Row> rows = new List<Row>();
-
-        // ロビーにいるチーム (チーム色の番号、小さい順)
-        private static List<int> teams = new List<int>();
-        private static float nextTeams = 0f;
-        // 選んでいるチーム。-1 = 全チーム共通
-        private static int selectedTeam = -1;
-        private static Type roomType;
-        private static bool roomTypeSearched = false;
-        private static float nextSync = 0f;
-        private static bool failed = false;
-
-        private static float nextLobbyCheck = 0f;
-        private static bool lobbyOpenCached = false;
-
-        // オンライン: RWF の PrivateRoomHandler / ローカル: ゲーム本体のキャラ選択 (CharacterSelectionInstance)
-        private static bool LobbyOpen()
+        private class TeamCell
         {
-            if (Time.unscaledTime < nextLobbyCheck) return lobbyOpenCached;
-            nextLobbyCheck = Time.unscaledTime + 0.25f;
-            lobbyOpenCached = OnlineLobbyOpen() || LocalLobbyOpen() || GameOverOpen();
-            return lobbyOpenCached;
+            public int color;
+            public int rule;
+            public TextMeshProUGUI valueText;
+            public GameObject buttons;
+            public string shown;
+            public bool diffShown;
         }
 
-        // 決着後の「続ける / リマッチ / 終了」を待っている間 (RWF.RoundEndHandler.waitingForHost)
+        private static readonly Color normalColor = Color.white;
+        private static readonly Color diffColor = new Color(1f, 0.78f, 0.3f, 1f);
+        private static readonly Color tabActiveColor = new Color(0.9f, 0.5f, 0.1f, 0.9f);
+        private static readonly Color tabInactiveColor = new Color(1f, 1f, 1f, 0.14f);
+        private static readonly Color tabDisabledColor = new Color(1f, 1f, 1f, 0.06f);
+        private static readonly Color warningColor = new Color(1f, 0.42f, 0.25f, 1f);
+        private static readonly Color warningFlashColor = new Color(1f, 0.85f, 0.25f, 1f);
+
+        private const float TabTop = 58f;
+        private const float BodyTop = 108f;
+        private const float RowHeight = 46f;
+        private const float TeamHeaderHeight = 44f;
+        private const float MinPanelWidth = 560f;
+        private const float TeamLabelWidth = 250f;
+
+        private static readonly string[] RuleLabels =
+        {
+            "Cards to pick per round",
+            "Cards to choose from",
+            "Points to win a round",
+            "Rounds to win the game"
+        };
+
+        private static GameObject canvasGo;
+        private static Canvas canvasComp;
+        private static CanvasGroup canvasGroup;
+        private static RectTransform panelRect;
+        private static TMP_FontAsset cachedLatin;
+
+        private static Button commonTabBtn;
+        private static Image commonTabBg;
+        private static RectTransform commonTabRect;
+        private static TextMeshProUGUI commonTabText;
+
+        private static Button teamTabBtn;
+        private static Image teamTabBg;
+        private static RectTransform teamTabRect;
+        private static TextMeshProUGUI teamTabText;
+
+        private static GameObject commonBodyGo;
+        private static readonly List<CommonRow> commonRows = new List<CommonRow>();
+
+        private static GameObject teamBodyGo;
+        private static GameObject teamGridGo;
+        private static TextMeshProUGUI emptyTeamsText;
+        private static readonly List<TeamCell> teamCells = new List<TeamCell>();
+        private static string builtTeamsKey = null;
+
+        private static GameObject fixedSidesRowGo;
+        private static RectTransform fixedSidesLabelRect;
+        private static RectTransform fixedSidesValueRect;
+        private static TextMeshProUGUI fixedSidesValue;
+        private static GameObject fixedSidesButtons;
+        private static RectTransform fixedSidesLeftRect;
+        private static RectTransform fixedSidesRightRect;
+        private static string fixedSidesShown = "";
+
+        private static GameObject resetBtnGo;
+        private static RectTransform resetBtnRect;
+
+        private static TextMeshProUGUI singleTeamNote;
+        private static TextMeshProUGUI teamNote;
+        private static string teamNoteShown = "";
+        private static TextMeshProUGUI hostNote;
+
+        private static List<int> teams = new List<int>();
+        private static int lobbyPlayerCount = 0;
+        private static float nextTeams = 0f;
+        private static float nextSync = 0f;
+        private static float singleTeamFlashUntil = 0f;
+        private static bool failed = false;
+
+        private static Type roomType;
+        private static bool roomTypeSearched = false;
+        private static System.Reflection.FieldInfo roomInstanceField;
+        private static System.Reflection.FieldInfo roomGridField;
+        private static System.Reflection.PropertyInfo roomCharsProp;
+
         private static Type endType;
         private static bool endTypeSearched = false;
-        private static bool GameOverOpen()
+        private static System.Reflection.FieldInfo endInstanceField;
+        private static System.Reflection.FieldInfo endWaitingField;
+        private static Type popupType;
+        private static System.Reflection.FieldInfo popupInstanceField;
+        private static System.Reflection.FieldInfo popupIsOpenField;
+
+        internal static void NotifySingleTeamBlocked()
         {
-            if (!endTypeSearched)
+            singleTeamFlashUntil = Time.unscaledTime + 2f;
+        }
+
+        internal static void HideImmediately()
+        {
+            if (canvasGo != null)
             {
-                endTypeSearched = true;
-                endType = AccessTools.TypeByName("RWF.RoundEndHandler");
+                SetVisible(false);
             }
-            if (endType == null) return false;
-            object inst = AccessTools.Field(endType, "instance").GetValue(null);
-            if (inst == null || (inst as UnityEngine.Object) == null) return false;
-            return (bool)AccessTools.Field(endType, "waitingForHost").GetValue(inst);
+        }
+
+        private static void SetVisible(bool visible)
+        {
+            if (canvasGo == null) return;
+            if (!visible)
+            {
+                if (canvasGroup != null)
+                {
+                    canvasGroup.alpha = 0f;
+                    canvasGroup.interactable = false;
+                    canvasGroup.blocksRaycasts = false;
+                }
+                if (canvasComp != null && canvasComp.enabled) canvasComp.enabled = false;
+                if (canvasGo.activeSelf) canvasGo.SetActive(false);
+            }
+            else
+            {
+                if (!canvasGo.activeSelf) canvasGo.SetActive(true);
+                if (canvasComp != null && !canvasComp.enabled) canvasComp.enabled = true;
+                if (canvasGroup != null)
+                {
+                    canvasGroup.alpha = 1f;
+                    canvasGroup.interactable = true;
+                    canvasGroup.blocksRaycasts = true;
+                }
+            }
+        }
+
+        // ローカルのキャラ選択画面が開いているか (モード選択や試合中・メインメニューでは必ず false)
+        internal static bool IsLocalCharacterSelectOpen()
+        {
+            if (PhotonNetwork.InRoom && !PhotonNetwork.OfflineMode) return false;
+            if (GameManager.instance != null && GameManager.instance.isPlaying) return false;
+            if (EscapeMenuHandler.isEscMenu) return false;
+            if (CharacterCreatorHandler.instance != null && CharacterCreatorHandler.instance.SomeoneIsEditing()) return false;
+            MainMenuHandler mm = MainMenuHandler.instance;
+            if (mm == null || !mm.isOpen || mm.CharacterSelect == null) return false;
+            Transform grid = mm.CharacterSelect.transform.childCount > 0 ? mm.CharacterSelect.transform.GetChild(0) : null;
+            return grid != null && grid.gameObject.activeInHierarchy;
         }
 
         private static bool OnlineLobbyOpen()
         {
+            if (!PhotonNetwork.InRoom || PhotonNetwork.OfflineMode) return false;
+            if (GameManager.instance != null && GameManager.instance.isPlaying) return false;
+            if (EscapeMenuHandler.isEscMenu) return false;
+            if (CharacterCreatorHandler.instance != null && CharacterCreatorHandler.instance.SomeoneIsEditing()) return false;
             if (!roomTypeSearched)
             {
                 roomTypeSearched = true;
                 roomType = AccessTools.TypeByName("RWF.PrivateRoomHandler");
+                if (roomType != null)
+                {
+                    roomInstanceField = AccessTools.Field(roomType, "instance");
+                    roomGridField = AccessTools.Field(roomType, "grid");
+                    roomCharsProp = AccessTools.Property(roomType, "PrivateRoomCharacters");
+                }
             }
-            if (roomType == null) return false;
-            object inst = AccessTools.Field(roomType, "instance").GetValue(null);
+            if (roomType == null || roomInstanceField == null) return false;
+            object inst = roomInstanceField.GetValue(null);
             if (inst == null || (inst as UnityEngine.Object) == null) return false;
-            return (bool)AccessTools.Property(roomType, "IsOpen").GetValue(inst, null);
-        }
-
-        private static bool LocalLobbyOpen()
-        {
-            foreach (CharacterSelectionInstance c in UnityEngine.Object.FindObjectsOfType<CharacterSelectionInstance>())
+            GameObject gridGo = roomGridField != null ? roomGridField.GetValue(inst) as GameObject : null;
+            if (gridGo == null || !gridGo.activeInHierarchy) return false;
+            // オンラインのゲームモード選択画面が開いている間は隠す
+            Transform mainPage = gridGo.transform.parent;
+            if (mainPage != null)
             {
-                if (c != null && c.isActiveAndEnabled) return true;
+                for (int i = 0; i < mainPage.childCount; i++)
+                {
+                    Transform child = mainPage.GetChild(i);
+                    if (child != null && child.gameObject != gridGo && child.gameObject.activeInHierarchy
+                        && child.name.IndexOf("GamemodeMenu", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return false;
+                    }
+                }
             }
-            return false;
+            return true;
         }
 
-        // ---------- 対象のチーム ----------
-        // ロビーでは TeamID はまだ決まっていない (RWF が試合開始時に色からランダムに割り当てる) ので、
-        // チームは色の番号 (colorID) で区別する。
+        // 決着後の「続ける / リマッチ / やめる」待ちの間だけ表示する
+        private static bool GameOverOpen()
+        {
+            if (GameManager.instance == null || !GameManager.instance.isPlaying || GameManager.instance.battleOngoing) return false;
+            if (MainMenuHandler.instance != null && MainMenuHandler.instance.isOpen) return false;
+            if (EscapeMenuHandler.isEscMenu) return false;
+            if (!endTypeSearched)
+            {
+                endTypeSearched = true;
+                endType = AccessTools.TypeByName("RWF.RoundEndHandler");
+                if (endType != null)
+                {
+                    endInstanceField = AccessTools.Field(endType, "instance");
+                    endWaitingField = AccessTools.Field(endType, "waitingForHost");
+                }
+                popupType = AccessTools.TypeByName("RWF.UI.PopUpMenu");
+                if (popupType != null)
+                {
+                    popupInstanceField = AccessTools.Field(popupType, "instance");
+                    popupIsOpenField = AccessTools.Field(popupType, "isOpen");
+                }
+            }
+            if (endType == null || endInstanceField == null || endWaitingField == null) return false;
+            object inst = endInstanceField.GetValue(null);
+            if (inst == null || (inst as UnityEngine.Object) == null) return false;
+            if (!(bool)endWaitingField.GetValue(inst)) return false;
+            if (PhotonNetwork.OfflineMode || PhotonNetwork.IsMasterClient)
+            {
+                if (popupType != null && popupInstanceField != null && popupIsOpenField != null)
+                {
+                    object pop = popupInstanceField.GetValue(null);
+                    if (pop == null || (pop as UnityEngine.Object) == null || !(bool)popupIsOpenField.GetValue(pop))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static bool LobbyOpen()
+        {
+            return OnlineLobbyOpen() || IsLocalCharacterSelectOpen() || GameOverOpen();
+        }
+
+        // ロビーにいるチーム (色の番号、小さい順) と参加人数を集める
         private static void RefreshTeams()
         {
             if (Time.unscaledTime < nextTeams) return;
-            nextTeams = Time.unscaledTime + 0.25f;
+            nextTeams = Time.unscaledTime + 0.2f;
             try
             {
                 List<int> found = new List<int>();
+                int count = 0;
                 if (PhotonNetwork.InRoom && !PhotonNetwork.OfflineMode && OnlineLobbyOpen())
                 {
-                    object inst = AccessTools.Field(roomType, "instance").GetValue(null);
-                    IEnumerable characters = AccessTools.Property(roomType, "PrivateRoomCharacters").GetValue(inst, null) as IEnumerable;
+                    object inst = roomInstanceField.GetValue(null);
+                    IEnumerable characters = roomCharsProp != null ? roomCharsProp.GetValue(inst, null) as IEnumerable : null;
                     if (characters != null)
                     {
                         foreach (object c in characters)
                         {
-                            if (c != null) found.Add((int)AccessTools.Field(c.GetType(), "colorID").GetValue(c));
+                            if (c != null)
+                            {
+                                count++;
+                                found.Add((int)AccessTools.Field(c.GetType(), "colorID").GetValue(c));
+                            }
                         }
                     }
                 }
-                else
+                else if (PlayerManager.instance != null && PlayerManager.instance.players != null)
                 {
-                    found = TeamRules.ColorsInGame();
+                    foreach (Player p in PlayerManager.instance.players)
+                    {
+                        if (p == null) continue;
+                        count++;
+                        found.Add(p.colorID());
+                    }
                 }
+                lobbyPlayerCount = count;
                 teams = found.Distinct().OrderBy(c => c).ToList();
             }
             catch (Exception)
@@ -451,63 +632,63 @@ namespace RoundsJPSettings
             }
         }
 
-        // 今このパネルが対象にしているチーム。選んだチームがいなくなったら共通に戻して見せる
-        private static int Target()
-        {
-            return TeamRules.Usable && teams.Contains(selectedTeam) ? selectedTeam : -1;
-        }
-
-        private static void CycleTarget(int d)
-        {
-            if (!TeamRules.Usable) return;
-            List<int> all = new List<int>();
-            all.Add(-1);
-            all.AddRange(teams);
-            int i = all.IndexOf(Target());
-            selectedTeam = all[(i + d + all.Count) % all.Count];
-        }
-
-        private static string RuleText(int rule)
-        {
-            int team = Target();
-            if (team >= 0)
-            {
-                return TeamRules.ForColor(team, rule) + (TeamRules.HasOverride(team, rule) ? "*" : "");
-            }
-            bool differs = TeamRules.Usable && teams.Any(c => TeamRules.HasOverride(c, rule));
-            return TeamRules.Common(rule) + (differs ? "*" : "");
-        }
-
-        private static void ChangeRule(int rule, int d)
-        {
-            int team = Target();
-            if (team >= 0)
-            {
-                TeamRules.SetOverride(team, rule, TeamRules.ForColor(team, rule) + d);
-                return;
-            }
-            ConfigEntry<int> entry = TeamRules.CommonConfig(rule);
-            entry.Value = Mathf.Clamp(entry.Value + d, TeamRules.Min[rule], TeamRules.Max[rule]);
-        }
-
-        // 1行の補足。上から順に優先する
-        private static string TeamNote()
+        private static string TeamNoteText()
         {
             if (!TeamRules.ModeAllowsTeams()) return "Team rules are off in this mode";
             if (!TeamRules.Usable) return TeamRules.Blocked ? "Team rules are off: someone has an older mod version" : "";
-            int team = Target();
-            if (team >= 0) return TeamRules.HasAnyOverride(team) ? "* Set for this team only" : "";
-            return teams.Any(c => TeamRules.HasAnyOverride(c)) ? "* Some teams have their own value" : "";
+            return "";
         }
 
         private static void UnreadyAll()
         {
             try
             {
-                object inst = AccessTools.Field(roomType, "instance").GetValue(null);
+                if (roomType == null || roomInstanceField == null) return;
+                object inst = roomInstanceField.GetValue(null);
                 if (inst != null) AccessTools.Method(roomType, "UnreadyAllPlayers").Invoke(inst, null);
             }
             catch (Exception) { }
+        }
+
+        private static void Changed()
+        {
+            Plugin.LoadLocalValues();
+            Plugin.SendSettingsToOthers();
+            UnreadyAll();
+        }
+
+        private static void SelectMode(bool useTeams)
+        {
+            if (!Plugin.IsHostOrOffline()) return;
+            if (useTeams && !TeamRules.Usable) return;
+            Plugin.UseTeamRulesConfig.Value = useTeams;
+            if (useTeams && teams.Count > 0)
+            {
+                TeamRules.EnsureTeamsInitialized(teams);
+            }
+            Changed();
+        }
+
+        private static void ChangeCommonRule(int rule, int d)
+        {
+            if (!Plugin.IsHostOrOffline()) return;
+            ConfigEntry<int> entry = TeamRules.CommonConfig(rule);
+            entry.Value = Mathf.Clamp(entry.Value + d, TeamRules.Min[rule], TeamRules.Max[rule]);
+            Changed();
+        }
+
+        private static void ChangeTeamRule(int color, int rule, int d)
+        {
+            if (!Plugin.IsHostOrOffline()) return;
+            TeamRules.SetTeamValue(color, rule, TeamRules.ForColor(color, rule) + d);
+            Changed();
+        }
+
+        private static void ResetAllTeamsClicked()
+        {
+            if (!Plugin.IsHostOrOffline()) return;
+            TeamRules.ResetAllTeams(teams);
+            Changed();
         }
 
         internal static void Tick()
@@ -518,28 +699,118 @@ namespace RoundsJPSettings
                 bool show = Plugin.LobbyPanelConfig.Value && LobbyOpen();
                 if (!show)
                 {
-                    if (canvasGo != null && canvasGo.activeSelf) canvasGo.SetActive(false);
+                    if (canvasGo != null && (canvasGo.activeSelf || (canvasComp != null && canvasComp.enabled)))
+                    {
+                        SetVisible(false);
+                    }
                     return;
                 }
                 if (canvasGo == null) Build();
-                if (!canvasGo.activeSelf) canvasGo.SetActive(true);
+                SetVisible(true);
 
                 bool host = Plugin.IsHostOrOffline();
-                if (host) Plugin.LoadLocalValues();
                 RefreshTeams();
-                foreach (Row r in rows)
+
+                bool usable = TeamRules.Usable;
+                bool showingTeamMode = usable && (host ? Plugin.UseTeamRulesConfig.Value : TeamRules.RemoteTeamMode);
+
+                if (host)
                 {
-                    string v = r.value();
-                    if (v != r.shown)
+                    if (showingTeamMode && teams.Count > 0)
                     {
-                        r.shown = v;
-                        r.valueText.text = v;
-                        r.valueText.color = v.EndsWith("*", StringComparison.Ordinal) ? overrideColor : normalColor;
+                        TeamRules.EnsureTeamsInitialized(teams);
                     }
-                    bool can = r.canChange();
-                    if (r.buttons.activeSelf != can) r.buttons.SetActive(can);
+                    Plugin.LoadLocalValues();
                 }
-                LayoutFooter(host);
+
+                // タブ状態の更新
+                commonTabBtn.interactable = host;
+                teamTabBtn.interactable = host && usable;
+                commonTabBg.color = !showingTeamMode ? tabActiveColor : tabInactiveColor;
+                teamTabBg.color = showingTeamMode ? tabActiveColor : (usable ? tabInactiveColor : tabDisabledColor);
+                commonTabText.color = !showingTeamMode ? Color.white : new Color(1f, 1f, 1f, 0.72f);
+                teamTabText.color = showingTeamMode ? Color.white : (usable ? new Color(1f, 1f, 1f, 0.72f) : new Color(1f, 1f, 1f, 0.35f));
+
+                if (commonBodyGo.activeSelf == showingTeamMode) commonBodyGo.SetActive(!showingTeamMode);
+                if (teamBodyGo.activeSelf != showingTeamMode) teamBodyGo.SetActive(showingTeamMode);
+
+                float panelWidth = MinPanelWidth;
+                float bodyHeight;
+
+                if (!showingTeamMode)
+                {
+                    foreach (CommonRow r in commonRows)
+                    {
+                        string v = TeamRules.Common(r.rule).ToString();
+                        if (v != r.shown)
+                        {
+                            r.shown = v;
+                            r.valueText.text = v;
+                        }
+                        if (r.buttons.activeSelf != host) r.buttons.SetActive(host);
+                    }
+                    bodyHeight = 4 * RowHeight;
+                }
+                else
+                {
+                    string key = string.Join(",", teams.Select(c => c.ToString()).ToArray());
+                    if (key != builtTeamsKey)
+                    {
+                        RebuildTeamGrid();
+                        builtTeamsKey = key;
+                    }
+
+                    if (teams.Count == 0)
+                    {
+                        if (!emptyTeamsText.gameObject.activeSelf) emptyTeamsText.gameObject.SetActive(true);
+                        if (teamGridGo.activeSelf) teamGridGo.SetActive(false);
+                        bodyHeight = 52f;
+                    }
+                    else
+                    {
+                        if (emptyTeamsText.gameObject.activeSelf) emptyTeamsText.gameObject.SetActive(false);
+                        if (!teamGridGo.activeSelf) teamGridGo.SetActive(true);
+
+                        float colWidth = TeamColumnWidth(teams.Count);
+                        panelWidth = Mathf.Max(MinPanelWidth, 20f + TeamLabelWidth + teams.Count * colWidth + 20f);
+
+                        // 行ごとにチーム間で値が違うか調べて色分けする
+                        bool[] rowDiffers = new bool[4];
+                        if (teams.Count >= 2)
+                        {
+                            for (int rule = 0; rule < 4; rule++)
+                            {
+                                int first = TeamRules.ForColor(teams[0], rule);
+                                for (int i = 1; i < teams.Count; i++)
+                                {
+                                    if (TeamRules.ForColor(teams[i], rule) != first)
+                                    {
+                                        rowDiffers[rule] = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        foreach (TeamCell cell in teamCells)
+                        {
+                            string v = TeamRules.ForColor(cell.color, cell.rule).ToString();
+                            bool diff = rowDiffers[cell.rule];
+                            if (v != cell.shown || diff != cell.diffShown)
+                            {
+                                cell.shown = v;
+                                cell.diffShown = diff;
+                                cell.valueText.text = v;
+                                cell.valueText.color = diff ? diffColor : normalColor;
+                            }
+                            bool can = host && TeamRules.RuleAvailable(cell.rule);
+                            if (cell.buttons.activeSelf != can) cell.buttons.SetActive(can);
+                        }
+                        bodyHeight = TeamHeaderHeight + 4 * RowHeight;
+                    }
+                }
+
+                LayoutPanel(panelWidth, bodyHeight, host, showingTeamMode);
 
                 // ホストは2秒おきに全員へ送り直す (あとから入った人にも確実に届くように)
                 if (host && Time.unscaledTime > nextSync)
@@ -551,50 +822,150 @@ namespace RoundsJPSettings
             catch (Exception e)
             {
                 failed = true;
-                if (canvasGo != null) canvasGo.SetActive(false);
+                SetVisible(false);
                 UnityEngine.Debug.LogError("[RoundsJPSettings] ロビーのルールパネルを停止: " + e);
             }
         }
 
-        // 行の下の「設定を消す」ボタンと補足。出すものだけを上から詰めて並べ、パネルの高さを合わせる
-        private static void LayoutFooter(bool host)
+        private static float TeamColumnWidth(int teamCount)
         {
-            float y = RowTop + rows.Count * RowHeight;
+            if (teamCount <= 4) return 128f;
+            if (teamCount <= 6) return 110f;
+            return 96f;
+        }
 
-            int team = Target();
-            bool reset = host && TeamRules.Usable && (team >= 0 ? TeamRules.HasAnyOverride(team) : TeamRules.AnyOverride);
-            if (resetGo.activeSelf != reset) resetGo.SetActive(reset);
-            if (reset)
+        private static void LayoutPanel(float panelWidth, float bodyHeight, bool host, bool showingTeamMode)
+        {
+            float halfTab = (panelWidth - 48f) * 0.5f;
+            commonTabRect.anchoredPosition = new Vector2(20f, -TabTop);
+            commonTabRect.sizeDelta = new Vector2(halfTab, 40f);
+            teamTabRect.anchoredPosition = new Vector2(28f + halfTab, -TabTop);
+            teamTabRect.sizeDelta = new Vector2(halfTab, 40f);
+
+            float y = BodyTop + bodyHeight + 6f;
+
+            // 開始サイドを固定 (共通・チーム別どちらでも操作可能)
+            fixedSidesRowGo.GetComponent<RectTransform>().anchoredPosition = new Vector2(0f, -y);
+            fixedSidesLabelRect.sizeDelta = new Vector2(panelWidth - 210f, 38f);
+            fixedSidesLeftRect.anchoredPosition = new Vector2(panelWidth - 180f, 0f);
+            fixedSidesValueRect.anchoredPosition = new Vector2(panelWidth - 138f, 0f);
+            fixedSidesRightRect.anchoredPosition = new Vector2(panelWidth - 60f, 0f);
+            string fs = Plugin.fixedSides ? "ON" : "OFF";
+            if (fs != fixedSidesShown)
             {
-                string label = team >= 0 ? "Reset this team's rules" : "Reset all team rules";
-                if (label != resetShown) { resetShown = label; resetLabel.text = label; }
-                y += RowHeight; // resetGo は行のすぐ下に固定
+                fixedSidesShown = fs;
+                fixedSidesValue.text = fs;
+            }
+            if (fixedSidesButtons.activeSelf != host) fixedSidesButtons.SetActive(host);
+            y += RowHeight;
+
+            // 「全チームの設定をリセット」ボタン (チーム別タブでホストに明示表示)
+            bool showReset = showingTeamMode && host;
+            if (resetBtnGo.activeSelf != showReset) resetBtnGo.SetActive(showReset);
+            if (showReset)
+            {
+                resetBtnRect.anchoredPosition = new Vector2(20f, -y);
+                resetBtnRect.sizeDelta = new Vector2(panelWidth - 40f, 38f);
+                y += 46f;
             }
 
-            string note = TeamNote();
+            // 1チーム警告 (チームモードで2人以上参加しているが1色しかいない)
+            bool singleTeam = TeamRules.ModeAllowsTeams() && lobbyPlayerCount >= 2 && teams.Count < 2;
+            if (singleTeamNote.gameObject.activeSelf != singleTeam) singleTeamNote.gameObject.SetActive(singleTeam);
+            if (singleTeam)
+            {
+                singleTeamNote.rectTransform.anchoredPosition = new Vector2(20f, -y);
+                singleTeamNote.rectTransform.sizeDelta = new Vector2(panelWidth - 40f, 32f);
+                singleTeamNote.color = Time.unscaledTime < singleTeamFlashUntil ? warningFlashColor : warningColor;
+                y += 32f;
+            }
+
+            // モード/バージョン補足
+            string note = TeamNoteText();
             bool showNote = note.Length > 0;
             if (teamNote.gameObject.activeSelf != showNote) teamNote.gameObject.SetActive(showNote);
             if (showNote)
             {
                 if (note != teamNoteShown) { teamNoteShown = note; teamNote.text = note; }
                 teamNote.rectTransform.anchoredPosition = new Vector2(20f, -y);
-                y += 32f;
+                teamNote.rectTransform.sizeDelta = new Vector2(panelWidth - 40f, 30f);
+                y += 30f;
             }
 
+            // ホスト以外への案内
             if (hostNote.gameObject.activeSelf == host) hostNote.gameObject.SetActive(!host);
             if (!host)
             {
                 hostNote.rectTransform.anchoredPosition = new Vector2(20f, -y);
-                y += 32f;
+                hostNote.rectTransform.sizeDelta = new Vector2(panelWidth - 40f, 30f);
+                y += 30f;
             }
-            panelRect.sizeDelta = new Vector2(620f, y + 10f);
+
+            panelRect.sizeDelta = new Vector2(panelWidth, y + 12f);
         }
 
-        private static void Changed()
+        private static void RebuildTeamGrid()
         {
-            Plugin.LoadLocalValues();
-            Plugin.SendSettingsToOthers();
-            UnreadyAll();
+            teamCells.Clear();
+            for (int i = teamGridGo.transform.childCount - 1; i >= 0; i--)
+            {
+                UnityEngine.Object.Destroy(teamGridGo.transform.GetChild(i).gameObject);
+            }
+            if (teams.Count == 0) return;
+
+            TMP_FontAsset latin = cachedLatin != null ? cachedLatin : LatinFont();
+            float colWidth = TeamColumnWidth(teams.Count);
+            float btnW = colWidth <= 100f ? 28f : 32f;
+
+            // チーム列ヘッダー (色バー + チーム色名)
+            for (int i = 0; i < teams.Count; i++)
+            {
+                int color = teams[i];
+                float colX = 20f + TeamLabelWidth + i * colWidth;
+
+                GameObject barGo = new GameObject("TeamColorBar", typeof(RectTransform));
+                barGo.transform.SetParent(teamGridGo.transform, false);
+                RectTransform brt = barGo.GetComponent<RectTransform>();
+                brt.anchorMin = brt.anchorMax = new Vector2(0f, 1f);
+                brt.pivot = new Vector2(0f, 1f);
+                brt.anchoredPosition = new Vector2(colX + 6f, -BodyTop - 34f);
+                brt.sizeDelta = new Vector2(colWidth - 12f, 5f);
+                Image barImg = barGo.AddComponent<Image>();
+                barImg.color = TeamRules.TeamColor(color);
+                barImg.raycastTarget = false;
+
+                TextMeshProUGUI ht = MakeText(teamGridGo.transform, TeamRules.ShortTeamName(color),
+                    new Vector2(colX + 4f, -BodyTop), new Vector2(colWidth - 8f, 32f), 22f, TextAlignmentOptions.Center, latin);
+                Shrink(ht, 22f);
+            }
+
+            // 4ルールの行
+            for (int rule = 0; rule < 4; rule++)
+            {
+                float y = -BodyTop - TeamHeaderHeight - rule * RowHeight;
+                TextMeshProUGUI lt = MakeText(teamGridGo.transform, RuleLabels[rule],
+                    new Vector2(20f, y), new Vector2(TeamLabelWidth - 12f, 38f), 23f, TextAlignmentOptions.MidlineLeft, latin);
+                Shrink(lt, 23f);
+
+                for (int i = 0; i < teams.Count; i++)
+                {
+                    int c = teams[i];
+                    int r = rule;
+                    float colX = 20f + TeamLabelWidth + i * colWidth;
+
+                    TeamCell cell = new TeamCell();
+                    cell.color = c;
+                    cell.rule = r;
+                    cell.valueText = MakeText(teamGridGo.transform, "",
+                        new Vector2(colX + btnW + 2f, y), new Vector2(colWidth - btnW * 2f - 4f, 38f), 26f, TextAlignmentOptions.Center, latin);
+                    cell.buttons = MakeGroup(teamGridGo.transform, "CellBtns");
+                    MakeSizedButton(cell.buttons.transform, "<", new Vector2(colX + 2f, y), new Vector2(btnW, 36f), 24f, latin,
+                        delegate { ChangeTeamRule(c, r, -1); });
+                    MakeSizedButton(cell.buttons.transform, ">", new Vector2(colX + colWidth - btnW - 2f, y), new Vector2(btnW, 36f), 24f, latin,
+                        delegate { ChangeTeamRule(c, r, +1); });
+                    teamCells.Add(cell);
+                }
+            }
         }
 
         private static TMP_FontAsset LatinFont()
@@ -632,7 +1003,7 @@ namespace RoundsJPSettings
             return t;
         }
 
-        private static void MakeButton(Transform parent, string label, Vector2 pos, TMP_FontAsset font, UnityEngine.Events.UnityAction onClick)
+        private static RectTransform MakeSizedButton(Transform parent, string label, Vector2 pos, Vector2 size, float fontSize, TMP_FontAsset font, UnityEngine.Events.UnityAction onClick)
         {
             GameObject go = new GameObject("Button", typeof(RectTransform));
             go.transform.SetParent(parent, false);
@@ -640,28 +1011,68 @@ namespace RoundsJPSettings
             rt.anchorMin = rt.anchorMax = new Vector2(0f, 1f);
             rt.pivot = new Vector2(0f, 1f);
             rt.anchoredPosition = pos;
-            rt.sizeDelta = new Vector2(44f, 40f);
+            rt.sizeDelta = size;
             Image img = go.AddComponent<Image>();
-            img.color = new Color(1f, 1f, 1f, 0.15f);
+            img.color = new Color(1f, 1f, 1f, 0.16f);
             Button b = go.AddComponent<Button>();
             ColorBlock cb = b.colors;
             cb.highlightedColor = new Color(1f, 0.6f, 0.1f, 1f);
             cb.pressedColor = new Color(1f, 0.45f, 0f, 1f);
             b.colors = cb;
             b.onClick.AddListener(onClick);
-            TextMeshProUGUI t = MakeText(go.transform, label, Vector2.zero, new Vector2(44f, 40f), 30f, TextAlignmentOptions.Center, font);
+            MakeText(go.transform, label, Vector2.zero, size, fontSize, TextAlignmentOptions.Center, font);
+            return rt;
+        }
+
+        private static Button MakeWideButton(Transform parent, string name, string label, Vector2 pos, Vector2 size, Color bgColor, float fontSize, TMP_FontAsset font, UnityEngine.Events.UnityAction onClick, out Image bgOut, out RectTransform rtOut, out TextMeshProUGUI textOut)
+        {
+            GameObject go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(parent, false);
+            rtOut = go.GetComponent<RectTransform>();
+            rtOut.anchorMin = rtOut.anchorMax = new Vector2(0f, 1f);
+            rtOut.pivot = new Vector2(0f, 1f);
+            rtOut.anchoredPosition = pos;
+            rtOut.sizeDelta = size;
+            bgOut = go.AddComponent<Image>();
+            bgOut.color = bgColor;
+            Button b = go.AddComponent<Button>();
+            ColorBlock cb = b.colors;
+            cb.highlightedColor = new Color(1f, 0.72f, 0.35f, 1f);
+            cb.pressedColor = new Color(1f, 0.5f, 0.1f, 1f);
+            cb.disabledColor = new Color(0.6f, 0.6f, 0.6f, 0.7f);
+            b.colors = cb;
+            b.onClick.AddListener(onClick);
+
+            GameObject textGo = new GameObject("Label", typeof(RectTransform));
+            textGo.transform.SetParent(go.transform, false);
+            RectTransform trt = textGo.GetComponent<RectTransform>();
+            trt.anchorMin = Vector2.zero;
+            trt.anchorMax = Vector2.one;
+            trt.offsetMin = new Vector2(8f, 0f);
+            trt.offsetMax = new Vector2(-8f, 0f);
+            textOut = textGo.AddComponent<TextMeshProUGUI>();
+            if (font != null) textOut.font = font;
+            textOut.fontSize = fontSize;
+            textOut.alignment = TextAlignmentOptions.Center;
+            textOut.enableWordWrapping = false;
+            textOut.color = Color.white;
+            textOut.raycastTarget = false;
+            textOut.richText = false;
+            textOut.text = label;
+            Shrink(textOut, fontSize);
+            return b;
         }
 
         // 長い訳語がほかの部品に重ならないよう、枠に合わせて縮める
         private static void Shrink(TextMeshProUGUI t, float max)
         {
             t.enableAutoSizing = true;
-            t.fontSizeMin = 16f;
+            t.fontSizeMin = 14f;
             t.fontSizeMax = max;
             t.overflowMode = TextOverflowModes.Ellipsis;
         }
 
-        // ボタンをまとめて出し入れするための、大きさのない入れ物
+        // 部品をまとめて出し入れするための、大きさのない入れ物
         private static GameObject MakeGroup(Transform panel, string name)
         {
             GameObject go = new GameObject(name, typeof(RectTransform));
@@ -674,45 +1085,22 @@ namespace RoundsJPSettings
             return go;
         }
 
-        // left = 「<」ボタンの x。値はそこから「>」(x = 555) までの間に出す
-        private static void AddRow(Transform panel, TMP_FontAsset latin, string label, float left, Func<string> value, Func<bool> canChange, Action<int> change)
-        {
-            float y = -RowTop - rows.Count * RowHeight;
-            Row r = new Row();
-            r.value = value;
-            r.canChange = canChange;
-            r.change = change;
-            TextMeshProUGUI lt = MakeText(panel, label, new Vector2(20f, y), new Vector2(left - 30f, 40f), 26f, TextAlignmentOptions.MidlineLeft, latin);
-            Shrink(lt, 26f);
-            float valueX = left + 45f;
-            r.valueText = MakeText(panel, "", new Vector2(valueX, y), new Vector2(555f - valueX, 40f), 30f, TextAlignmentOptions.Center, latin);
-            r.buttons = MakeGroup(panel, "Buttons");
-            MakeButton(r.buttons.transform, "<", new Vector2(left, y), latin, delegate { r.change(-1); });
-            MakeButton(r.buttons.transform, ">", new Vector2(555f, y), latin, delegate { r.change(+1); });
-            rows.Add(r);
-        }
-
-        private static void AddRuleRow(Transform panel, TMP_FontAsset latin, string label, int rule)
-        {
-            AddRow(panel, latin, label, 430f, delegate { return RuleText(rule); },
-                delegate { return Plugin.IsHostOrOffline(); },
-                delegate (int d) { ChangeRule(rule, d); Changed(); });
-        }
-
         private static void Build()
         {
             TMP_FontAsset latin = LatinFont();
+            cachedLatin = latin;
 
             canvasGo = new GameObject("RoundsJPSettings_LobbyRules");
             UnityEngine.Object.DontDestroyOnLoad(canvasGo);
-            Canvas canvas = canvasGo.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 500;
+            canvasComp = canvasGo.AddComponent<Canvas>();
+            canvasComp.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvasComp.sortingOrder = 500;
             CanvasScaler scaler = canvasGo.AddComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
             scaler.referenceResolution = new Vector2(1920f, 1080f);
             scaler.matchWidthOrHeight = 0.5f;
             canvasGo.AddComponent<GraphicRaycaster>();
+            canvasGroup = canvasGo.AddComponent<CanvasGroup>();
 
             GameObject panelGo = new GameObject("Panel", typeof(RectTransform));
             panelGo.transform.SetParent(canvasGo.transform, false);
@@ -720,54 +1108,102 @@ namespace RoundsJPSettings
             prt.anchorMin = prt.anchorMax = new Vector2(1f, 1f);
             prt.pivot = new Vector2(1f, 1f);
             prt.anchoredPosition = new Vector2(-24f, -24f);
-            prt.sizeDelta = new Vector2(620f, 360f);
+            prt.sizeDelta = new Vector2(MinPanelWidth, 380f);
             panelRect = prt;
             Image bg = panelGo.AddComponent<Image>();
-            bg.color = new Color(0f, 0f, 0f, 0.6f);
+            bg.color = new Color(0f, 0f, 0f, 0.68f);
             bg.raycastTarget = false;
             Transform panel = panelGo.transform;
 
-            MakeText(panel, "RULES", new Vector2(20f, -14f), new Vector2(300f, 46f), 34f, TextAlignmentOptions.MidlineLeft, latin);
-            hostNote = MakeText(panel, "Only the host can change these", new Vector2(20f, -RowTop), new Vector2(580f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
-            teamNote = MakeText(panel, "", new Vector2(20f, -RowTop), new Vector2(580f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
-            Shrink(teamNote, 20f);
+            // タイトル
+            MakeText(panel, "RULES", new Vector2(20f, -12f), new Vector2(360f, 40f), 32f, TextAlignmentOptions.MidlineLeft, latin);
 
-            // 対象の切り替えは表示だけなので、ルールの変更 (Changed) としては扱わない
-            AddRow(panel, latin, "Applies to", 210f,
-                delegate { int t = Target(); return t >= 0 ? TeamRules.TeamName(t) : "All teams"; },
-                delegate { return TeamRules.Usable && teams.Count > 0; },
-                CycleTarget);
-            Shrink(rows[rows.Count - 1].valueText, 28f);
+            // 上部モード切り替えタブ (共通ルール / チーム別ルール)
+            commonTabBtn = MakeWideButton(panel, "CommonTab", "Common rules", new Vector2(20f, -TabTop), new Vector2(256f, 40f),
+                tabActiveColor, 22f, latin, delegate { SelectMode(false); }, out commonTabBg, out commonTabRect, out commonTabText);
+            teamTabBtn = MakeWideButton(panel, "TeamTab", "Team rules", new Vector2(284f, -TabTop), new Vector2(256f, 40f),
+                tabInactiveColor, 22f, latin, delegate { SelectMode(true); }, out teamTabBg, out teamTabRect, out teamTabText);
 
-            AddRuleRow(panel, latin, "Cards to pick per round", TeamRules.Picks);
-            AddRuleRow(panel, latin, "Cards to choose from", TeamRules.Draws);
-            AddRuleRow(panel, latin, "Points to win a round", TeamRules.Points);
-            AddRuleRow(panel, latin, "Rounds to win the game", TeamRules.Rounds);
-            // 開始サイドは全チーム共通だけ。チームを選んでいる間は変えられないようにする
-            AddRow(panel, latin, "Fixed starting sides", 430f, delegate { return Plugin.fixedSides ? "ON" : "OFF"; },
-                delegate { return Plugin.IsHostOrOffline() && Target() < 0; },
-                delegate (int d) { Plugin.FixedSidesConfig.Value = !Plugin.FixedSidesConfig.Value; Changed(); });
+            // 共通ルール本体 (1列)
+            commonBodyGo = MakeGroup(panel, "CommonBody");
+            commonRows.Clear();
+            for (int rule = 0; rule < 4; rule++)
+            {
+                int r = rule;
+                float y = -BodyTop - rule * RowHeight;
+                CommonRow row = new CommonRow();
+                row.rule = r;
+                TextMeshProUGUI lt = MakeText(commonBodyGo.transform, RuleLabels[rule],
+                    new Vector2(20f, y), new Vector2(350f, 38f), 24f, TextAlignmentOptions.MidlineLeft, latin);
+                Shrink(lt, 24f);
+                row.valueText = MakeText(commonBodyGo.transform, "",
+                    new Vector2(422f, y), new Vector2(76f, 38f), 28f, TextAlignmentOptions.Center, latin);
+                row.buttons = MakeGroup(commonBodyGo.transform, "Buttons");
+                MakeSizedButton(row.buttons.transform, "<", new Vector2(380f, y), new Vector2(40f, 38f), 28f, latin,
+                    delegate { ChangeCommonRule(r, -1); });
+                MakeSizedButton(row.buttons.transform, ">", new Vector2(500f, y), new Vector2(40f, 38f), 28f, latin,
+                    delegate { ChangeCommonRule(r, +1); });
+                commonRows.Add(row);
+            }
 
-            float y = -RowTop - rows.Count * RowHeight;
-            resetGo = MakeGroup(panel, "Reset");
-            resetLabel = MakeText(resetGo.transform, "", new Vector2(20f, y), new Vector2(520f, 40f), 24f, TextAlignmentOptions.MidlineLeft, latin);
-            Shrink(resetLabel, 24f);
-            MakeButton(resetGo.transform, "X", new Vector2(555f, y), latin, delegate { TeamRules.ClearOverrides(Target()); Changed(); });
+            // チーム別ルール本体 (全チーム一覧)
+            teamBodyGo = MakeGroup(panel, "TeamBody");
+            teamGridGo = MakeGroup(teamBodyGo.transform, "TeamGrid");
+            emptyTeamsText = MakeText(teamBodyGo.transform, "Join to configure teams",
+                new Vector2(20f, -BodyTop), new Vector2(520f, 44f), 22f, TextAlignmentOptions.MidlineLeft, latin);
+            emptyTeamsText.color = new Color(1f, 1f, 1f, 0.78f);
+            Shrink(emptyTeamsText, 22f);
+
+            // 開始サイド固定 (共通・チーム別共通フッター)
+            fixedSidesRowGo = MakeGroup(panel, "FixedSidesRow");
+            TextMeshProUGUI fsl = MakeText(fixedSidesRowGo.transform, "Fixed starting sides",
+                new Vector2(20f, 0f), new Vector2(350f, 38f), 24f, TextAlignmentOptions.MidlineLeft, latin);
+            Shrink(fsl, 24f);
+            fixedSidesLabelRect = fsl.rectTransform;
+            fixedSidesValue = MakeText(fixedSidesRowGo.transform, "",
+                new Vector2(422f, 0f), new Vector2(76f, 38f), 26f, TextAlignmentOptions.Center, latin);
+            fixedSidesValueRect = fixedSidesValue.rectTransform;
+            fixedSidesButtons = MakeGroup(fixedSidesRowGo.transform, "Buttons");
+            fixedSidesLeftRect = MakeSizedButton(fixedSidesButtons.transform, "<", new Vector2(380f, 0f), new Vector2(40f, 38f), 28f, latin,
+                delegate { Plugin.FixedSidesConfig.Value = !Plugin.FixedSidesConfig.Value; Changed(); });
+            fixedSidesRightRect = MakeSizedButton(fixedSidesButtons.transform, ">", new Vector2(500f, 0f), new Vector2(40f, 38f), 28f, latin,
+                delegate { Plugin.FixedSidesConfig.Value = !Plugin.FixedSidesConfig.Value; Changed(); });
+
+            // 「全チームの設定をリセット」ボタン
+            Image resetBg;
+            TextMeshProUGUI resetText;
+            Button resetBtn = MakeWideButton(panel, "ResetAllTeamsBtn", "Reset all team rules", new Vector2(20f, -BodyTop), new Vector2(520f, 38f),
+                new Color(0.72f, 0.22f, 0.16f, 0.55f), 22f, latin, ResetAllTeamsClicked, out resetBg, out resetBtnRect, out resetText);
+            resetBtnGo = resetBtn.gameObject;
+
+            // 警告・補足
+            singleTeamNote = MakeText(panel, "Need at least 2 teams to start", new Vector2(20f, -BodyTop), new Vector2(520f, 32f), 20f, TextAlignmentOptions.MidlineLeft, latin);
+            singleTeamNote.color = warningColor;
+            Shrink(singleTeamNote, 20f);
+            singleTeamNote.gameObject.SetActive(false);
+
+            teamNote = MakeText(panel, "", new Vector2(20f, -BodyTop), new Vector2(520f, 30f), 19f, TextAlignmentOptions.MidlineLeft, latin);
+            teamNote.color = new Color(1f, 0.85f, 0.55f, 0.9f);
+            Shrink(teamNote, 19f);
+            teamNote.gameObject.SetActive(false);
+
+            hostNote = MakeText(panel, "Only the host can change these", new Vector2(20f, -BodyTop), new Vector2(520f, 30f), 19f, TextAlignmentOptions.MidlineLeft, latin);
+            hostNote.color = new Color(0.85f, 0.85f, 0.85f, 0.85f);
+            Shrink(hostNote, 19f);
+            hostNote.gameObject.SetActive(false);
         }
     }
 
     // =====================================================================
     //  チームごとのルール (非対称ルール)
     //
-    //  共通値 (Plugin.picks など) が既定で、チームごとに上書きがあればそちらを使う。
+    //  共通ルールモード時は全チームが Plugin.picks 等の共通値を使う。
+    //  チーム別ルールモード時は各チーム (colorID) が4項目すべての値を独立して持ち、
+    //  共通値と同じ値に設定しても上書き解除にならない。
     //
-    //  チームの区別には TeamID ではなくチームの色 (colorID) を使う。
-    //  RWF は試合開始のたびに TeamID を色からランダムな順で割り当てるので、TeamID で覚えると
-    //  ロビーで設定したのと違うチームに効いてしまう。色はロビーでも試合中も変わらない。
-    //  上書きは Dictionary で持つので、チーム数に上限はない。
-    //
-    //  オンラインではホストの上書きを文字列にしてルームのプロパティに載せ、全員がそれを読む。
-    //  対応版でない人が1人でもいると勝敗判定がずれて試合が止まるので、全員が対応版のときだけ有効にする。
+    //  オンラインではホストのチーム別ルール文字列をルームのプロパティに載せ、全員がそれを読む。
+    //  対応版でない人 (1.0.0等) が1人でもいると勝敗判定がずれて試合が止まるので、
+    //  全員が対応版のときだけ有効にする。1.1.0 との互換も保つ。
     // =====================================================================
     internal static class TeamRules
     {
@@ -776,17 +1212,33 @@ namespace RoundsJPSettings
         internal const int Points = 2;
         internal const int Rounds = 3;
         private const int RuleCount = 4;
-        private const int Inherit = -1; // 共通値のまま
+        private const int Inherit = -1; // 旧1.1.0形式の "-" 読み込み互換用
 
         internal static readonly int[] Min = { 0, 1, 1, 1 };
         internal static readonly int[] Max = { Plugin.MaxPicks, Plugin.MaxDraws, 10, 20 };
 
-        private const string RoomKey = "RoundsJPSettings.TeamOverrides"; // ルーム: 上書きの文字列
+        private const string RoomKey = "RoundsJPSettings.TeamOverrides"; // ルーム: チーム別ルールの文字列 (空 = 共通ルール)
         private const string PlayerKey = "RoundsJPSettings.TeamRules";   // 各プレイヤー: 対応版の印
 
-        // 今有効な上書き。色の番号 → ルールごとの値 (Inherit = 共通値)
+        // 今有効なチーム別の値。色の番号 → ルールごとの値 (Inherit は旧ホスト互換で共通値扱い)
         private static Dictionary<int, int[]> current = new Dictionary<int, int[]>();
         private static string currentText = "";
+        private static bool remoteTeamMode = false;
+
+        internal static bool RemoteTeamMode
+        {
+            get { return remoteTeamMode; }
+        }
+
+        // 今まさにチーム別ルールを使う状態か
+        internal static bool Active
+        {
+            get
+            {
+                if (!Usable) return false;
+                return Plugin.IsHostOrOffline() ? Plugin.UseTeamRulesConfig.Value : remoteTeamMode;
+            }
+        }
 
         // ---------- 参照 ----------
         internal static int Common(int rule)
@@ -831,41 +1283,27 @@ namespace RoundsJPSettings
         }
 
         // 判定のパッチが当たらなかったルールは、共通値のまま使う
-        private static bool RuleAvailable(int rule)
+        internal static bool RuleAvailable(int rule)
         {
             if (rule == Rounds) return TeamRulesPatches.RoundsReady;
             if (rule == Points) return TeamRulesPatches.PointsReady;
             return true;
         }
 
-        internal static bool HasOverride(int color, int rule)
-        {
-            int[] values;
-            return color >= 0 && RuleAvailable(rule) && current.TryGetValue(color, out values) && values[rule] != Inherit;
-        }
-
-        internal static bool HasAnyOverride(int color)
-        {
-            for (int rule = 0; rule < RuleCount; rule++)
-            {
-                if (HasOverride(color, rule)) return true;
-            }
-            return false;
-        }
-
-        internal static bool AnyOverride
-        {
-            get { return current.Count > 0; }
-        }
-
         internal static int ForColor(int color, int rule)
         {
-            return HasOverride(color, rule) && ModeAllowsTeams() ? current[color][rule] : Common(rule);
+            if (!Active || color < 0 || !RuleAvailable(rule)) return Common(rule);
+            int[] values;
+            if (current.TryGetValue(color, out values) && values[rule] != Inherit)
+            {
+                return values[rule];
+            }
+            return Common(rule);
         }
 
         internal static int ForPlayer(int playerID, int rule)
         {
-            if (current.Count == 0) return Common(rule);
+            if (!Active || current.Count == 0) return Common(rule);
             try
             {
                 foreach (Player p in PlayerManager.instance.players)
@@ -903,21 +1341,32 @@ namespace RoundsJPSettings
             return -1;
         }
 
-        // "Team Orange" の形。日本語辞書で「チーム オレンジ」になる
-        internal static string TeamName(int color)
+        // 列見出し用の短い色名 ("Orange" → 日本語辞書で「オレンジ」)
+        internal static string ShortTeamName(int color)
         {
             try
             {
                 string name = UnboundLib.Utils.ExtraPlayerSkins.GetTeamColorName(color);
-                if (!string.IsNullOrEmpty(name)) return "Team " + name;
+                if (!string.IsNullOrEmpty(name)) return name;
             }
             catch (Exception) { }
             return "Team " + (color + 1);
         }
 
+        internal static Color TeamColor(int color)
+        {
+            try
+            {
+                PlayerSkin skin = PlayerSkinBank.GetPlayerSkinColors(color);
+                if (skin != null) return skin.color;
+            }
+            catch (Exception) { }
+            return Color.white;
+        }
+
         // ---------- 文字列との変換 ----------
-        // 「色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。- は共通値のまま。
-        // 例: 0:2,-,-,3;1:-,-,-,5
+        // 「色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。
+        // 例: 0:2,5,2,3;1:1,5,2,5 (1.1.0 との互換のため "-" も読み込み時は共通値として解釈)
         private static string Encode(Dictionary<int, int[]> data)
         {
             List<string> entries = new List<string>();
@@ -930,7 +1379,7 @@ namespace RoundsJPSettings
             return string.Join(";", entries.ToArray());
         }
 
-        // 読めない部分は飛ばす。項目が足りなければ共通値、知らない項目が後ろにあれば無視する
+        // 読めない部分は飛ばす。項目が足りなければ Inherit (共通値)、知らない項目が後ろにあれば無視する
         private static Dictionary<int, int[]> Decode(string text)
         {
             Dictionary<int, int[]> data = new Dictionary<int, int[]>();
@@ -962,28 +1411,78 @@ namespace RoundsJPSettings
         }
 
         // ---------- 変更 (ホスト / オフライン) ----------
-        internal static void SetOverride(int color, int rule, int value)
+        // 指定したチームに全4項目の明示値がなければ、現在の共通値から初期化する (既存の明示値は変えない)
+        internal static void EnsureTeamsInitialized(IEnumerable<int> colors)
         {
-            if (!RuleAvailable(rule)) return;
+            if (!Plugin.IsHostOrOffline() || colors == null) return;
+            Dictionary<int, int[]> data = Decode(Plugin.TeamOverridesConfig.Value);
+            bool dirty = false;
+            foreach (int color in colors)
+            {
+                if (color < 0) continue;
+                int[] values;
+                if (!data.TryGetValue(color, out values))
+                {
+                    values = new int[RuleCount];
+                    for (int r = 0; r < RuleCount; r++) values[r] = Common(r);
+                    data[color] = values;
+                    dirty = true;
+                }
+                else
+                {
+                    for (int r = 0; r < RuleCount; r++)
+                    {
+                        if (values[r] == Inherit)
+                        {
+                            values[r] = Common(r);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if (dirty)
+            {
+                Plugin.TeamOverridesConfig.Value = Encode(data);
+            }
+        }
+
+        // チームの値をそのまま保存する。共通値と同じ値になっても上書き解除にはしない。
+        internal static void SetTeamValue(int color, int rule, int value)
+        {
+            if (!RuleAvailable(rule) || color < 0) return;
             Dictionary<int, int[]> data = Decode(Plugin.TeamOverridesConfig.Value);
             int[] values;
             if (!data.TryGetValue(color, out values))
             {
-                values = new int[] { Inherit, Inherit, Inherit, Inherit };
+                values = new int[RuleCount];
+                for (int r = 0; r < RuleCount; r++) values[r] = Common(r);
                 data[color] = values;
             }
-            value = Mathf.Clamp(value, Min[rule], Max[rule]);
-            // 共通値と同じに戻したら上書きをやめる (あとで共通値を変えたときについてくる)
-            values[rule] = value == Common(rule) ? Inherit : value;
+            else
+            {
+                for (int r = 0; r < RuleCount; r++)
+                {
+                    if (values[r] == Inherit) values[r] = Common(r);
+                }
+            }
+            values[rule] = Mathf.Clamp(value, Min[rule], Max[rule]);
             Plugin.TeamOverridesConfig.Value = Encode(data);
         }
 
-        // color = -1 なら全チーム分
-        internal static void ClearOverrides(int color)
+        // 全チームの保存済み設定をリセットし、チーム別モード中なら現在の共通値で揃え直す
+        internal static void ResetAllTeams(IEnumerable<int> presentColors)
         {
-            Dictionary<int, int[]> data = Decode(Plugin.TeamOverridesConfig.Value);
-            if (color < 0) data.Clear();
-            else data.Remove(color);
+            Dictionary<int, int[]> data = new Dictionary<int, int[]>();
+            if (Plugin.UseTeamRulesConfig.Value && presentColors != null)
+            {
+                foreach (int color in presentColors)
+                {
+                    if (color < 0 || data.ContainsKey(color)) continue;
+                    int[] values = new int[RuleCount];
+                    for (int r = 0; r < RuleCount; r++) values[r] = Common(r);
+                    data[color] = values;
+                }
+            }
             Plugin.TeamOverridesConfig.Value = Encode(data);
         }
 
@@ -991,7 +1490,8 @@ namespace RoundsJPSettings
         internal static void LoadFromConfig()
         {
             string before = currentText;
-            SetCurrent(Online() && !everyoneSupports ? "" : Plugin.TeamOverridesConfig.Value);
+            bool useTeam = Plugin.UseTeamRulesConfig != null && Plugin.UseTeamRulesConfig.Value && ModeAllowsTeams() && (!Online() || everyoneSupports);
+            SetCurrent(useTeam ? Plugin.TeamOverridesConfig.Value : "");
             // 自分で使う値と配った値がずれている時間を作らないよう、変わったらすぐ配る
             if (currentText != before) Publish();
         }
@@ -1046,6 +1546,7 @@ namespace RoundsJPSettings
             {
                 everyoneSupports = false; // 次の部屋で確かめ直す
                 unsupportedSince = -1f;
+                remoteTeamMode = false;
                 LoadFromConfig();
                 return;
             }
@@ -1099,16 +1600,19 @@ namespace RoundsJPSettings
             }
         }
 
-        // ホスト以外: ルームに載っている上書きを使う。載っていなければ (ホストが旧バージョンなど) 上書きなし
+        // ホスト以外: ルームに載っているチーム別ルールを使う。空または未設定なら共通ルール
         internal static void ReadFromRoom()
         {
             if (!Online() || PhotonNetwork.IsMasterClient) return;
             try
             {
-                SetCurrent(GetProperty(PhotonNetwork.CurrentRoom, RoomKey) as string);
+                string text = GetProperty(PhotonNetwork.CurrentRoom, RoomKey) as string;
+                remoteTeamMode = !string.IsNullOrEmpty(text);
+                SetCurrent(text);
             }
             catch (Exception e)
             {
+                remoteTeamMode = false;
                 SetCurrent("");
                 SyncFailed(e);
             }
@@ -1445,6 +1949,291 @@ namespace RoundsJPSettings
             {
                 LogOnce("ポイント表示の調整", e);
             }
+        }
+    }
+
+    // =====================================================================
+    //  バグ修正パッチ (v1.2.0)
+    //  1) 1チーム開始での RWF RoundRobinStrategy.RefreshOrder 例外防止 + ローカル1チーム開始ブロック
+    //  2) シーン復帰時の RoundEndHandler.waitingForHost 残留リセット
+    //  3) キャラ選択画面の B キー (AI生成) ブロック + RWF CharacterSelectionInstance_Patch_Update / GoBack NRE ガード
+    // =====================================================================
+    internal static class FixPatches
+    {
+        private static readonly HashSet<string> loggedErrors = new HashSet<string>();
+        private static System.Reflection.FieldInfo playerOrdersField;
+        private static System.Reflection.FieldInfo teamOrderField;
+
+        private static void LogOnce(string where, Exception e)
+        {
+            if (loggedErrors.Add(where))
+            {
+                UnityEngine.Debug.LogError("[RoundsJPSettings] " + where + "に失敗: " + e);
+            }
+        }
+
+        private static HarmonyMethod Mine(string name)
+        {
+            return new HarmonyMethod(AccessTools.Method(typeof(FixPatches), name));
+        }
+
+        internal static void Apply(Harmony harmony)
+        {
+            // Bug 1: RWF RoundRobinStrategy.RefreshOrder / GetPlayers の配列外参照防止
+            try
+            {
+                Type rrType = AccessTools.TypeByName("RWF.Algorithms.RoundRobinStrategy");
+                if (rrType != null)
+                {
+                    playerOrdersField = AccessTools.Field(rrType, "playerOrders");
+                    teamOrderField = AccessTools.Field(rrType, "teamOrder");
+
+                    System.Reflection.MethodBase refresh = AccessTools.Method(rrType, "RefreshOrder", new Type[] { typeof(int[]) });
+                    if (refresh != null)
+                    {
+                        harmony.Patch(refresh, prefix: Mine("RoundRobin_RefreshOrder_Prefix"));
+                    }
+
+                    System.Reflection.MethodBase getPlayers = AccessTools.Method(rrType, "GetPlayers", new Type[] { typeof(int[]) });
+                    if (getPlayers != null)
+                    {
+                        harmony.Patch(getPlayers, prefix: Mine("RoundRobin_GetPlayers_Prefix"));
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce("RoundRobinStrategy の保護パッチ", e); }
+
+            // Bug 3: RWF CharacterSelectionInstance_Patch_Update.Prefix への直接ガード
+            try
+            {
+                Type csiPatchType = AccessTools.TypeByName("RWF.Patches.CharacterSelectionInstance_Patch_Update");
+                if (csiPatchType != null)
+                {
+                    System.Reflection.MethodBase rwfPrefix = AccessTools.Method(csiPatchType, "Prefix");
+                    if (rwfPrefix != null)
+                    {
+                        harmony.Patch(rwfPrefix, prefix: Mine("RwfCharSelectUpdate_Guard_Prefix"));
+                    }
+                }
+            }
+            catch (Exception e) { LogOnce("CharacterSelectionInstance_Patch_Update の保護パッチ", e); }
+        }
+
+        // Bug 2 補助: Main シーンへ戻ったときに RoundEndHandler.waitingForHost が true のまま残っていれば解除する
+        internal static void ResetStaleGameOverState()
+        {
+            try
+            {
+                if (GameManager.instance != null && GameManager.instance.isPlaying) return;
+                Type endType = AccessTools.TypeByName("RWF.RoundEndHandler");
+                if (endType == null) return;
+                System.Reflection.FieldInfo instField = AccessTools.Field(endType, "instance");
+                System.Reflection.FieldInfo waitField = AccessTools.Field(endType, "waitingForHost");
+                if (instField == null || waitField == null) return;
+                object inst = instField.GetValue(null);
+                if (inst != null && (inst as UnityEngine.Object) != null)
+                {
+                    waitField.SetValue(inst, false);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        // Bug 1: teamOrder が空や1件だけのときに ArgumentOutOfRangeException で落ちない安全な RefreshOrder
+        private static bool RoundRobin_RefreshOrder_Prefix(object __instance, int[] winningTeamIDs)
+        {
+            try
+            {
+                int[] winners = winningTeamIDs ?? new int[0];
+                Dictionary<int, List<Player>> playerOrders = playerOrdersField != null
+                    ? playerOrdersField.GetValue(__instance) as Dictionary<int, List<Player>> : null;
+                List<int> teamOrder = teamOrderField != null
+                    ? teamOrderField.GetValue(__instance) as List<int> : null;
+
+                if (playerOrders != null)
+                {
+                    foreach (int key in playerOrders.Keys)
+                    {
+                        if (!winners.Contains(key))
+                        {
+                            List<Player> list = playerOrders[key];
+                            if (list != null && list.Count > 1)
+                            {
+                                list.Add(list[0]);
+                                list.RemoveAt(0);
+                            }
+                        }
+                    }
+                }
+
+                if (teamOrder != null && teamOrder.Count > 1)
+                {
+                    foreach (int winningTeamID in winners)
+                    {
+                        int winningTeamIndex = teamOrder.IndexOf(winningTeamID);
+                        if (winningTeamIndex != -1)
+                        {
+                            teamOrder.RemoveAt(winningTeamIndex);
+                            if (teamOrder.Count > 0)
+                            {
+                                teamOrder.Add(teamOrder[0]);
+                                teamOrder.RemoveAt(0);
+                            }
+                            teamOrder.Insert(winningTeamIndex, winningTeamID);
+                        }
+                        else if (teamOrder.Count > 0)
+                        {
+                            teamOrder.Add(teamOrder[0]);
+                            teamOrder.RemoveAt(0);
+                        }
+                    }
+                }
+                return false;
+            }
+            catch (Exception e)
+            {
+                LogOnce("RoundRobinStrategy.RefreshOrder の安全実行", e);
+                return false;
+            }
+        }
+
+        private static bool RoundRobin_GetPlayers_Prefix(object __instance, ref IEnumerable<Player> __result)
+        {
+            try
+            {
+                Dictionary<int, List<Player>> playerOrders = playerOrdersField != null
+                    ? playerOrdersField.GetValue(__instance) as Dictionary<int, List<Player>> : null;
+                if (playerOrders == null || playerOrders.Count == 0)
+                {
+                    __result = new List<Player>();
+                    return false;
+                }
+            }
+            catch (Exception) { }
+            return true;
+        }
+
+        // Bug 3: RWF の CharacterSelectionInstance_Patch_Update.Prefix が null 参照で落ちないように止める
+        private static bool RwfCharSelectUpdate_Guard_Prefix(CharacterSelectionInstance __0, ref HoverEvent[] __1, ref bool __result)
+        {
+            if (__0 == null || __0.currentPlayer == null) return true;
+            if (__0.currentPlayer.data == null || __0.currentPlayer.data.playerActions == null || __1 == null || __1.Length == 0)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    // Bug 1: ローカルのチーム戦で全員が1チーム (同色) のまま開始してしまうのを防ぐ
+    [HarmonyPatch(typeof(CharacterSelectionInstance), "ReadyUp")]
+    [HarmonyPriority(Priority.First)]
+    internal class CharacterSelectionInstance_ReadyUp_Guard_Patch
+    {
+        private static bool Prefix(CharacterSelectionInstance __instance, CharacterSelectionInstance[] ___selectors, bool ___isReady)
+        {
+            try
+            {
+                // 準備解除は常に通す
+                if (___isReady) return true;
+                IGameModeHandler gm = GameModeManager.CurrentHandler;
+                if (gm == null || !gm.AllowTeams) return true;
+                if (___selectors == null) return true;
+
+                int numReady = 1; // この呼び出しで自分も準備OKになる想定
+                int numPlayers = 0;
+                HashSet<int> colors = new HashSet<int>();
+
+                for (int i = 0; i < ___selectors.Length; i++)
+                {
+                    CharacterSelectionInstance s = ___selectors[i];
+                    if (s == null) continue;
+                    if (s != __instance && (bool)AccessTools.Field(typeof(CharacterSelectionInstance), "isReady").GetValue(s))
+                    {
+                        numReady++;
+                    }
+                    if (s.currentPlayer != null)
+                    {
+                        numPlayers++;
+                        colors.Add(s.currentPlayer.colorID());
+                    }
+                }
+
+                if (numPlayers >= 2 && numReady >= numPlayers && colors.Count < 2)
+                {
+                    LobbyPanel.NotifySingleTeamBlocked();
+                    UnityEngine.Debug.Log("[RoundsJPSettings] チームが1色だけのため開始を保留しました (2チーム以上に分けてください)");
+                    return false;
+                }
+            }
+            catch (Exception) { }
+            return true;
+        }
+    }
+
+    // Bug 3: ローカルのキャラ選択画面で B キーによる AI プレイヤー追加を止める (サンドボックスのテストAIは維持)
+    [HarmonyPatch(typeof(PlayerAssigner), "CreatePlayer")]
+    [HarmonyPriority(Priority.First)]
+    internal class PlayerAssigner_CreatePlayer_Guard_Patch
+    {
+        private static bool Prefix(bool isAI)
+        {
+            if (!isAI) return true;
+            try
+            {
+                bool inSandbox = GM_Test.instance != null && GM_Test.instance.gameObject.activeInHierarchy;
+                if (!inSandbox && (LobbyPanel.IsLocalCharacterSelectOpen() || (MainMenuHandler.instance != null && MainMenuHandler.instance.isOpen)))
+                {
+                    UnityEngine.Debug.Log("[RoundsJPSettings] キャラ選択画面での AI 追加 (B キー) を無効化しました");
+                    return false;
+                }
+            }
+            catch (Exception) { }
+            return true;
+        }
+    }
+
+    // Bug 3: CharacterSelectionInstance.Update 自体の安全ガード (playerActions が null のプレイヤー等)
+    [HarmonyPatch(typeof(CharacterSelectionInstance), "Update")]
+    [HarmonyPriority(Priority.First)]
+    internal class CharacterSelectionInstance_Update_Guard_Patch
+    {
+        private static bool Prefix(CharacterSelectionInstance __instance, HoverEvent[] ___buttons)
+        {
+            if (__instance == null || __instance.currentPlayer == null) return true;
+            if (__instance.currentPlayer.data == null || __instance.currentPlayer.data.playerActions == null
+                || ___buttons == null || ___buttons.Length == 0)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    // Bug 3: GoBack.Update で playerActions が null のキャラ選択枠が残っていても NRE で止まらずリセットする
+    [HarmonyPatch(typeof(GoBack), "Update")]
+    [HarmonyPriority(Priority.First)]
+    internal class GoBack_Update_Guard_Patch
+    {
+        private static void Prefix(GoBack __instance)
+        {
+            if (__instance == null) return;
+            try
+            {
+                if (!Input.GetKeyDown(KeyCode.Escape)) return;
+                CharacterSelectionInstance[] list = __instance.GetComponentsInChildren<CharacterSelectionInstance>(true);
+                for (int i = 0; i < list.Length; i++)
+                {
+                    CharacterSelectionInstance csi = list[i];
+                    if (csi != null && csi.currentPlayer != null
+                        && (csi.currentPlayer.data == null || csi.currentPlayer.data.playerActions == null))
+                    {
+                        csi.ResetMenu();
+                    }
+                }
+            }
+            catch (Exception) { }
         }
     }
 
@@ -2140,18 +2929,93 @@ namespace RoundsJPSettings
             { "Fixed starting sides", "開始サイドを固定する|チームの左右を固定|毎ラウンド同じ左右から始める|チームの左右を入れかえない|左右を入れかえない|チームの左右：ランダムをオフ" },
             { "RULES", "ゲーム設定|ルール" },
             { "Only the host can change these", "ホストだけが変えられます|ホストのオプション" },
-            // チームごとのルール
+            // チームごとのルール / パネル改修 (v1.2.0)
+            { "Common rules", "共通ルール|ぜんたいルール" },
+            { "Team rules", "チーム別ルール|チームルール" },
             { "Applies to", "対象のチーム|チームを選ぶ|チーム" },
             { "All teams", "全チーム共通|すべてのチーム" },
             { "Reset this team's rules", "このチームの設定を消す|このチームをリセット|チームをリセット" },
-            { "Reset all team rules", "チームごとの設定を全部消す|すべてのチームをリセット" },
+            { "Reset all team rules", "全チームの設定をリセット|すべてのチームをリセット" },
+            { "Need at least 2 teams to start", "2チーム以上に分けてください|2チーム以上でかいしできます" },
+            { "Join to configure teams", "参加するとチームが表示されます|プレイヤーがはいったらチームが出ます" },
             { "* Some teams have their own value", "* チームごとに違う値があります|* チームで数がちがう" },
             { "* Set for this team only", "* このチームだけの値|* このチームだけ" },
-            { "Team rules are off in this mode", "このモードではチームごとの設定は使えません|このモードはすべてのプレイヤーが同じルール" },
-            { "Team rules are off: someone has an older mod version", "古い MOD の人がいるのでチームごとの設定はオフ|MOD のバージョンがちがうのでチームのルールはオフ" },
-            { "Team rules can be set in the lobby", "チームごとの設定はロビーのルールパネルで変えられます|チームのルールはロビーで変えられます|チームのルールはロビーで" },
+            { "Team rules are off in this mode", "このモードではチーム別ルールは使えません|このモードはすべてのプレイヤーが同じルール" },
+            { "Team rules are off: someone has an older mod version", "古い MOD の人がいるのでチーム別ルールはオフ|MOD のバージョンがちがうのでチームのルールはオフ" },
+            { "Team rules can be set in the lobby", "チーム別ルールはロビーのルールパネルで変えられます|チームのルールはロビーで変えられます|チームのルールはロビーで" },
+            { "select game mode", "ゲームモードを選ぶ|ゲームモード" },
+            { "select team", "チームを選ぶ" },
             { "ON", "オン" },
             { "OFF", "オフ" },
+            // UnboundLib StatsViewer (カード選択画面のステータス表示)
+            { "Gun Stats", "銃ステータス|じゅうステータス" },
+            { "Other Stats", "その他ステータス|そのたステータス" },
+            { "Character Stats", "キャラステータス|キャラクター" },
+            { "Block Stats", "ブロックステータス|ブロック" },
+            { "Ammo Regen", "弾薬回復|たまかいふく" },
+            { "Max Ammo", "最大弾数|さいだいだんすう" },
+            { "Reload Time Mult", "リロード倍率|リロードばいりつ" },
+            { "Reload Time Add", "リロード加算|リロードかさん" },
+            { "Reload Time", "リロード時間|リロードじかん" },
+            { "Calculated Reload Time", "計算リロード時間|リロードじかん(けいさん)" },
+            { "Default Cooldown", "基本クールダウン|きほんクールダウン" },
+            { "Lock Gun To Default", "銃を初期値で固定|じゅうをしょきちでこてい" },
+            { "Unblockable", "ブロック不可|ブロックふか" },
+            { "Ignore Walls", "壁貫通|かべかんつう" },
+            { "Number Of Projectiles", "弾数|だんすう" },
+            { "Damage", "ダメージ" },
+            { "Bullet Damage Mult", "弾ダメージ倍率|ダメージばいりつ" },
+            { "Calculated Damage", "計算ダメージ|ダメージ(けいさん)" },
+            { "Percentage Damage (Of Target Health)", "割合ダメージ|わりあいダメージ" },
+            { "Size", "サイズ" },
+            { "Knockback", "ノックバック" },
+            { "Projectile Speed", "弾速|たまのスピード" },
+            { "Projectile Sim Speed", "弾シミュレーション速度|たまシミュレーションそくど" },
+            { "Gravity", "重力|じゅうりょく" },
+            { "Attack Speed", "連射速度|れんしゃそくど" },
+            { "Speed Mult On Bounce", "バウンド時速度倍率|バウンドじそくどばいりつ" },
+            { "Damage Mult On Bounce", "バウンド時ダメージ倍率|バウンドじダメージばいりつ" },
+            { "Spread", "拡散|かくさん" },
+            { "Spread Mult", "拡散倍率|かくさんばいりつ" },
+            { "Calculated Spread", "計算拡散|かくさん(けいさん)" },
+            { "Drag", "空気抵抗|くうきていこう" },
+            { "Drag Min Speed", "最低減速速度|さいていげんそくそくど" },
+            { "Time Between Bullets", "弾間隔|たまかんかく" },
+            { "Reflects", "反射回数|はんしゃかいすう" },
+            { "Bursts", "バースト数|バーストすう" },
+            { "Slow", "スロウ" },
+            { "Damage After Distance Mult", "距離減衰倍率|きょりげんすいばいりつ" },
+            { "Don't Allow Auto Fire", "オート連射不可|オートれんしゃふか" },
+            { "Destroy Bullet After", "弾の消滅時間|たまのしょうめつじかん" },
+            { "Use Charge", "チャージ使用|チャージしよう" },
+            { "Charge Number Of Projectiles To", "チャージ時弾数|チャージじだんすう" },
+            { "Charge Damage Mult", "チャージ時ダメージ倍率|チャージじダメージばいりつ" },
+            { "Charge Spread To", "チャージ時拡散|チャージじかくさん" },
+            { "Charge Recoil To", "チャージ時反動|チャージじはんどう" },
+            { "Projectile Color", "弾の色|たまのいろ" },
+            { "Size Mult", "サイズ倍率|サイズばいりつ" },
+            { "Max Health", "最大体力|さいだいたいりょく" },
+            { "Calculated Scale", "計算サイズ|サイズ(けいさん)" },
+            { "Calculated Mass", "計算質量|しつりょう(けいさん)" },
+            { "Movement Speed", "移動速度|いどうそくど" },
+            { "Jump", "ジャンプ力|ジャンプりょく" },
+            { "Jumps", "ジャンプ回数|ジャンプかいすう" },
+            { "Gravity Force", "重力強度|じゅうりょくきょうど" },
+            { "Regeneration", "自然回復|しぜんかいふく" },
+            { "Life Steal", "ライフスティール" },
+            { "Respawns", "リスポーン数|リスポーンすう" },
+            { "Seconds To Take Damage Over", "継続ダメージ時間|けいぞくダメージじかん" },
+            { "Refresh On Damage", "被弾時リセット|ひだんじリセット" },
+            { "Automatic Reload", "自動リロード|じどうリロード" },
+            { "Cooldown Mult", "クールダウン倍率|クールダウンばいりつ" },
+            { "Cooldown Add", "クールダウン加算|クールダウンかさん" },
+            { "Cooldown", "クールダウン" },
+            { "Calculated Cooldown", "計算クールダウン|クールダウン(けいさん)" },
+            { "Force To Add", "追加ノックバック|ついかノックバック" },
+            { "Force To Add Up", "上方向ノックバック|うえほうこうノックバック" },
+            { "Additional Blocks", "追加ブロック数|ついかブロックすう" },
+            { "Healing", "回復量|かいふくりょう" },
+            { "Auto Block", "自動ブロック|じどうブロック" },
             // UnboundLib
             { "MODS", "MOD" },
             { "LOCAL", "ローカル" },
@@ -2314,14 +3178,15 @@ namespace RoundsJPSettings
         // ---------- フォント ----------
         // ゲームは言語ごとにフォントを切り替えていて、日本語は NotoSansJP-Light SDF を使う。
         // このフォントはゲーム内で使う字だけを収めた部分フォントなので、訳語に使えない漢字がある。
-        //  - 日本語にした文字は、フォントをゲーム標準の日本語フォントに差し替えて見た目を揃える
-        //  - 訳語にフォントにない字が混ざっていたら、□ にせず英語のまま出す
-        //  - 起動直後はフォントがまだ読み込まれていないので、見つかるまで1秒おきに探し直す
+        //  - まずゲーム標準の日本語フォント単体で全部出せる候補を優先して見た目を揃える
+        //  - 部分フォントにない漢字を含む訳語は、OS の日本語フォントをフォールバックに足して表示する
+        //  - それでも出せない字がある場合だけ、□ にせず英語のまま出す
         internal static TMP_FontAsset japaneseFont = null;
         private static float nextSearchTime = 0f;
         private static int searchCount = 0;
         private static readonly List<TMP_Text> pending = new List<TMP_Text>();
-        private static readonly Dictionary<string, bool> coverCache = new Dictionary<string, bool>();
+        private static readonly Dictionary<string, bool> nativeCoverCache = new Dictionary<string, bool>();
+        private static readonly Dictionary<string, bool> fallbackCoverCache = new Dictionary<string, bool>();
 
         internal static bool HasJapanese(string s)
         {
@@ -2343,13 +3208,30 @@ namespace RoundsJPSettings
             return '\0';
         }
 
+        private static bool FontHasDirect(TMP_FontAsset f, char c)
+        {
+            try { return f != null && f.HasCharacter(c, false, false); }
+            catch (Exception) { return false; }
+        }
+
         private static bool FontHas(TMP_FontAsset f, char c)
         {
             try { return f != null && f.HasCharacter(c, true, true); }
             catch (Exception) { return false; }
         }
 
-        private static string MissingChars(TMP_FontAsset f, string s)
+        private static string MissingCharsDirect(TMP_FontAsset f, string s)
+        {
+            string missing = "";
+            foreach (char c in s)
+            {
+                if (char.IsWhiteSpace(c) || missing.IndexOf(c) >= 0) continue;
+                if (!FontHasDirect(f, c)) missing += c;
+            }
+            return missing;
+        }
+
+        private static string MissingCharsWithFallback(TMP_FontAsset f, string s)
         {
             string missing = "";
             foreach (char c in s)
@@ -2360,15 +3242,39 @@ namespace RoundsJPSettings
             return missing;
         }
 
-        private static bool JapaneseFontCovers(string s)
+        private static bool JapaneseFontCoversNative(string s)
         {
             bool ok;
-            if (!coverCache.TryGetValue(s, out ok))
+            if (!nativeCoverCache.TryGetValue(s, out ok))
             {
-                ok = MissingChars(japaneseFont, s).Length == 0;
-                coverCache[s] = ok;
+                ok = MissingCharsDirect(japaneseFont, s).Length == 0;
+                nativeCoverCache[s] = ok;
             }
             return ok;
+        }
+
+        private static bool JapaneseFontCoversAny(string s)
+        {
+            bool ok;
+            if (!fallbackCoverCache.TryGetValue(s, out ok))
+            {
+                ok = MissingCharsWithFallback(japaneseFont, s).Length == 0;
+                fallbackCoverCache[s] = ok;
+            }
+            return ok;
+        }
+
+        private static void EnsureOsFontLoaded()
+        {
+            if (!osFontTried)
+            {
+                osFontTried = true;
+                osFont = LoadOsFont();
+            }
+            if (japaneseFont != null && osFont != null && AddFallback(japaneseFont, osFont))
+            {
+                fallbackCoverCache.Clear();
+            }
         }
 
         private static TMP_FontAsset FindJapaneseFont()
@@ -2376,7 +3282,7 @@ namespace RoundsJPSettings
             // 1) 名前に JP を含む読み込み済みフォント (ゲーム本体の NotoSansJP-Light SDF など)
             foreach (TMP_FontAsset f in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
             {
-                if (f != null && f.name.IndexOf("JP", StringComparison.OrdinalIgnoreCase) >= 0 && FontHas(f, 'ン'))
+                if (f != null && f.name.IndexOf("JP", StringComparison.OrdinalIgnoreCase) >= 0 && FontHasDirect(f, 'ン'))
                 {
                     return f;
                 }
@@ -2387,7 +3293,7 @@ namespace RoundsJPSettings
                 if (t == null || t.font == null || pending.Contains(t)) continue;
                 string s = t.text;
                 char first = FirstJapanese(s);
-                if (first != '\0' && FontHas(t.font, first) && FontHas(t.font, 'ン'))
+                if (first != '\0' && FontHasDirect(t.font, first) && FontHasDirect(t.font, 'ン'))
                 {
                     return t.font;
                 }
@@ -2395,7 +3301,7 @@ namespace RoundsJPSettings
             return null;
         }
 
-        // 訳語ごとに、ゲームの日本語フォントで出せない字をログに書き出す (訳語の調整用)
+        // 訳語ごとに、ゲームの日本語フォント (および OS フォールバック) で出せない字をログに書き出す
         private static void ReportMissing()
         {
             List<string> all = new List<string>(exact.Values);
@@ -2407,23 +3313,39 @@ namespace RoundsJPSettings
             all.Add("表示中：バニラ");
             all.Add("1行のカード数：0123456789");
             all.Add("1行のマップ数：0123456789");
+            int fallbackUsed = 0;
             int bad = 0;
             foreach (string entry in all.Distinct())
             {
-                // 「第1候補|第2候補|...」のうち出せるものがあれば OK
+                // 「第1候補|第2候補|...」のうちゲーム標準フォント単体で出せるものがあるか
                 string[] candidates = entry.Split('|');
-                bool any = false;
+                bool nativeOk = false;
                 foreach (string c in candidates)
                 {
-                    if (MissingChars(japaneseFont, c).Length == 0) { any = true; break; }
+                    if (MissingCharsDirect(japaneseFont, c).Length == 0) { nativeOk = true; break; }
                 }
-                if (!any)
+                if (nativeOk) continue;
+
+                bool fallbackOk = false;
+                if (osFont != null)
+                {
+                    foreach (string c in candidates)
+                    {
+                        if (MissingCharsWithFallback(japaneseFont, c).Length == 0) { fallbackOk = true; break; }
+                    }
+                }
+                if (fallbackOk)
+                {
+                    fallbackUsed++;
+                }
+                else
                 {
                     bad++;
-                    UnityEngine.Debug.Log("[RoundsJPSettings] フォントにない字: 「" + MissingChars(japaneseFont, entry.Replace("|", "")) + "」 in 「" + entry + "」");
+                    UnityEngine.Debug.Log("[RoundsJPSettings] フォントにない字: 「" + MissingCharsWithFallback(japaneseFont, entry.Replace("|", "")) + "」 in 「" + entry + "」");
                 }
             }
-            UnityEngine.Debug.Log("[RoundsJPSettings] 日本語フォント: " + japaneseFont.name + " / 英語のまま出す訳語: " + bad + " 件");
+            UnityEngine.Debug.Log("[RoundsJPSettings] 日本語フォント: " + japaneseFont.name
+                + " / OSフォールバック使用訳語: " + fallbackUsed + " 件 / 英語のまま出す訳語: " + bad + " 件");
         }
 
         // set_text の直前に呼ぶ。表示する文字列を返し、必要ならフォントを差し替える。
@@ -2445,16 +3367,36 @@ namespace RoundsJPSettings
                 if (!pending.Contains(text)) pending.Add(text);
                 return original;
             }
-            // 候補を順に試し、ゲームの日本語フォントで全部出せる最初のものを使う
+            // 1) ゲーム標準の日本語フォント単体で全部出せる最初の候補を使う
             foreach (string c in candidates)
             {
-                if (JapaneseFontCovers(c))
+                if (JapaneseFontCoversNative(c))
                 {
                     if (text.font != japaneseFont)
                     {
-                        text.font = japaneseFont; // 見た目をゲーム標準の日本語フォントに揃える
+                        text.font = japaneseFont;
                     }
                     return c;
+                }
+            }
+            // 2) OS 日本語フォントがまだなら読み込んでフォールバックに足す
+            if (!osFontTried)
+            {
+                EnsureOsFontLoaded();
+            }
+            // 3) OS フォールバック込みで出せる最初の候補 (最も自然な第1候補優先) を使う
+            if (osFont != null)
+            {
+                foreach (string c in candidates)
+                {
+                    if (JapaneseFontCoversAny(c))
+                    {
+                        if (text.font != japaneseFont)
+                        {
+                            text.font = japaneseFont;
+                        }
+                        return c;
+                    }
                 }
             }
             return original; // □ になるくらいなら英語のまま
@@ -2481,12 +3423,13 @@ namespace RoundsJPSettings
                             List<string> names = new List<string>();
                             foreach (TMP_FontAsset f in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
                             {
-                                if (f != null) names.Add(f.name + (FontHas(f, 'ン') ? "(ン有)" : ""));
+                                if (f != null) names.Add(f.name + (FontHasDirect(f, 'ン') ? "(ン有)" : ""));
                             }
                             UnityEngine.Debug.LogWarning("[RoundsJPSettings] 日本語フォントが見つかりません。読み込み済みフォント: " + string.Join(", ", names.ToArray()));
                         }
                         return;
                     }
+                    EnsureOsFontLoaded();
                     ReportMissing();
                 }
                 List<TMP_Text> list = new List<TMP_Text>(pending);
@@ -2577,11 +3520,16 @@ namespace RoundsJPSettings
             return null;
         }
 
-        private static void AddFallback(TMP_FontAsset font, TMP_FontAsset fallback)
+        private static bool AddFallback(TMP_FontAsset font, TMP_FontAsset fallback)
         {
-            if (fallback == null || font == fallback) return;
+            if (fallback == null || font == fallback) return false;
             if (font.fallbackFontAssetTable == null) font.fallbackFontAssetTable = new List<TMP_FontAsset>();
-            if (!font.fallbackFontAssetTable.Contains(fallback)) font.fallbackFontAssetTable.Add(fallback);
+            if (!font.fallbackFontAssetTable.Contains(fallback))
+            {
+                font.fallbackFontAssetTable.Add(fallback);
+                return true;
+            }
+            return false;
         }
 
         // ---------- カード/マップのオン・オフ画面 ----------
@@ -2644,17 +3592,13 @@ namespace RoundsJPSettings
             nextFallbackTime = Time.unscaledTime + 2f;
             try
             {
-                if (!osFontTried)
-                {
-                    osFontTried = true;
-                    osFont = LoadOsFont();
-                }
+                EnsureOsFontLoaded();
                 bool changed = false;
                 foreach (TMP_FontAsset f in Resources.FindObjectsOfTypeAll<TMP_FontAsset>())
                 {
                     if (f == null || f == japaneseFont || f == osFont) continue;
                     if (!patchedFonts.Add(f.GetInstanceID())) continue;
-                    if (f.name.IndexOf("JP", StringComparison.OrdinalIgnoreCase) >= 0) continue; // 日本語フォントには足さない
+                    if (f.name.IndexOf("JP", StringComparison.OrdinalIgnoreCase) >= 0) continue; // 日本語フォント自身は EnsureOsFontLoaded で処理済み
                     AddFallback(f, japaneseFont);
                     AddFallback(f, osFont);
                     changed = true;
