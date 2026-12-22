@@ -1,7 +1,1 @@
-{
-    "name": "RoundsJPSettings",
-    "version_number": "1.1.0",
-    "website_url": "",
-    "description": "Pick/Draw N cards, points/rounds to win, Japanese UI for RWF on ROUNDS v1.1.2",
-    "dependencies": [ ]
-}
+ewogICAgIm5hbWUiOiAiUm91bmRzSlBTZXR0aW5ncyIsCiAgICAidmVyc2lvbl9udW1iZXIiOiAiMS4yLjAiLAogICAgIndlYnNpdGVfdXJsIjogIiIsCiAgICAiZGVzY3JpcHRpb24iOiAiUGljay9EcmF3IE4gY2FyZHMsIHBvaW50cy9yb3VuZHMgdG8gd2luLCBKYXBhbmVzZSBVSSBmb3IgUldGIG9uIFJPVU5EUyB2MS4xLjIiLAogICAgImRlcGVuZGVuY2llcyI6IFsgXQp9Cg==
