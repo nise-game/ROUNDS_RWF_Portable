@@ -31,20 +31,37 @@ function Test-SameFile($a, $b) {
     (Test-Path $a) -and (Test-Path $b) -and ((Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash)
 }
 
+# ゲームフォルダに 2 ファイルを置く。play は winhttp.dll の有無で導入済みか判断するので、winhttp.dll は最後に置く
+function Install-GameFiles($game) {
+    foreach ($f in 'doorstop_config.ini', 'winhttp.dll') {
+        $dst = Join-Path $game $f
+        $src = Join-Path $GameFiles $f
+        if ((Test-Path $dst) -and -not (Test-SameFile $src $dst)) {
+            $bak = "$dst.bak_" + (Get-Date -Format 'yyyyMMddHHmmss')
+            Move-Item $dst $bak
+            Write-Host "既存の $f を $bak に退避しました"
+        }
+        Copy-Item $src $dst -Force
+    }
+}
+
+# 導入済みなら $true、未導入なら $false。このパック以外のファイルがあるときは、勝手に置き換えずに止まる
+function Test-Installed($game) {
+    if (Test-SameFile (Join-Path $GameFiles 'winhttp.dll') (Join-Path $game 'winhttp.dll')) { return $true }
+    foreach ($f in 'winhttp.dll', 'doorstop_config.ini') {
+        $dst = Join-Path $game $f
+        if ((Test-Path $dst) -and -not (Test-SameFile (Join-Path $GameFiles $f) $dst)) {
+            throw "ゲームフォルダに、このパックのものと違う $f があります（ほかの mod ローダーや別の版のパックなど）。置き換えてよければ install.bat を実行してください（元のファイルは退避されます）: $dst"
+        }
+    }
+    return $false
+}
+
 switch ($Action) {
     'install' {
         $game = Get-GameDir
         Write-Host "ROUNDS のフォルダ: $game"
-        foreach ($f in 'winhttp.dll', 'doorstop_config.ini') {
-            $dst = Join-Path $game $f
-            $src = Join-Path $GameFiles $f
-            if ((Test-Path $dst) -and -not (Test-SameFile $src $dst)) {
-                $bak = "$dst.bak_" + (Get-Date -Format 'yyyyMMddHHmmss')
-                Move-Item $dst $bak
-                Write-Host "既存の $f を $bak に退避しました"
-            }
-            Copy-Item $src $dst -Force
-        }
+        Install-GameFiles $game
         Write-Host ''
         Write-Host '導入しました。play.bat で mod 入り ROUNDS が起動します。'
         Write-Host '(Steam から普通に起動した場合は今まで通り mod なしです)'
@@ -52,8 +69,9 @@ switch ($Action) {
     'play' {
         if (-not (Test-Path $Preloader)) { throw "BepInEx が見つかりません: $Preloader" }
         $game = Get-GameDir
-        if (-not (Test-SameFile (Join-Path $GameFiles 'winhttp.dll') (Join-Path $game 'winhttp.dll'))) {
-            throw '先に install.bat を実行してください。'
+        if (-not (Test-Installed $game)) {
+            Write-Host "初回の導入をします。ROUNDS のフォルダ: $game"
+            Install-GameFiles $game
         }
         if ($Preloader -match '[^\x20-\x7e]') {
             Write-Host '注意: このフォルダのパスに日本語などが含まれています。mod が読み込まれない場合は、英数字だけのパス (例: C:\Games\ROUNDS_RWF_Portable) に移してください。' -ForegroundColor Yellow

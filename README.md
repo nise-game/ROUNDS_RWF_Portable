@@ -9,7 +9,7 @@ ROUNDS（Steam）に **RoundsWithFriends（RWF）と日本語化を同梱した�
 [![Download for Linux](https://img.shields.io/badge/%E2%AC%87%20Download-Linux%20%2F%20Steam%20Deck-2ea44f?style=for-the-badge)](https://github.com/nise-game/ROUNDS_RWF_Portable/releases/latest/download/RWFP-linux.zip)
 [![Download for Windows](https://img.shields.io/badge/%E2%AC%87%20Download-Windows-0969da?style=for-the-badge)](https://github.com/nise-game/ROUNDS_RWF_Portable/releases/latest/download/RWFP-windows.zip)
 
-zipを展開して `ROUNDS_RWF_Portable` フォルダを開き、最初に一度だけ `install.sh`（Linux / Steam Deck）/ `install.bat`（Windows）を実行してください。以後は `play.sh` / `play.bat` でmod入りROUNDSが起動します。
+zipを展開して `ROUNDS_RWF_Portable` フォルダを開き、`play.sh`（Linux / Steam Deck）/ `play.bat`（Windows）を実行すると、mod入りROUNDSが起動します。初回に必要な導入も `play` が自動で行います。
 
 ## 特徴
 
@@ -22,9 +22,11 @@ zipを展開して `ROUNDS_RWF_Portable` フォルダを開き、最初に一度
 
 ## 使い方（遊ぶ側）
 
-1. パックを展開し、`install.bat`（Linux / Steam Deck は `install.sh`）を一度だけ実行
-2. `play.bat` / `play.sh` で起動（mod 入り）。Steam から普通に起動すればバニラ
+1. パックを展開する
+2. `play.bat`（Linux / Steam Deck は `play.sh`）で起動（mod 入り。初回は導入も自動）。Steam から普通に起動すればバニラ
 3. mod の出し入れは `profile.txt` を編集して再起動（詳細は [PLATFORM.md](ROUNDS_RWF_Portable/PLATFORM.md)）
+
+ゲームフォルダに別の mod ローダーのファイルがあるときは、`play` は置き換えずに止まります。置き換えてよければ `install.bat` / `install.sh` を実行してください（元のファイルは退避されます）。
 
 導入手順の詳細はパック内の `README_ja.txt` を参照してください。
 
@@ -50,6 +52,6 @@ python3 tools/ensure.py --fix
 
 ## 状態と注意
 
-- プラットフォーム層のロジックは自動テスト（27件）で検証済み。ただし **実ゲームでの起動・オンライン対戦は検証中** のため、表示されるハッシュやログ（`BepInEx/LogOutput.log`）でエラー確認をしながら使ってください
+- プラットフォーム層のロジックは自動テスト（32件）で検証済み。ただし **実ゲームでの起動・オンライン対戦は検証中** のため、表示されるハッシュやログ（`BepInEx/LogOutput.log`）でエラー確認をしながら使ってください
 - 参加者全員が同じ構成（同じハッシュ）でないとマルチで同期がずれます
 - パックを共有するときは `BepInEx/LogOutput.log` を含めないでください（セッション情報が記録されることがあります）

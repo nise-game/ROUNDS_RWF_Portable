@@ -271,6 +271,68 @@ class DirectLaunchTest(Base):
         self.assertEqual((read(local), read(conf)), before)
 
 
+class AutoInstallTest(Base):
+    FILES = ("winhttp.dll", "doorstop_config.ini")
+
+    def setUp(self):
+        super().setUp()
+        self.proton("Proton 9.0")
+        for f in self.FILES:
+            os.remove(os.path.join(self.game, f))
+
+    def assertInstalled(self):
+        for f in self.FILES:
+            with open(os.path.join(PACK, "game_files", f), "rb") as a, open(os.path.join(self.game, f), "rb") as b:
+                self.assertEqual(a.read(), b.read(), f)
+
+    def assertNothingDone(self, before):
+        self.assertEqual(sorted(os.listdir(self.game)), before)
+        self.assertFalse(os.path.exists(os.path.join(self.pack, "synced")))
+        self.assertFalse(os.path.exists(self.h("proton_args")))
+
+    def test_first_play_installs_and_launches(self):
+        r = self.run_sh("play.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("初回の導入", r.stdout)
+        self.assertInstalled()
+        self.wait_for(self.h("proton_args"))
+        self.assertNotIn("初回の導入", self.run_sh("play.sh").stdout)
+
+    def test_foreign_file_is_not_replaced(self):
+        for f in self.FILES:
+            path = os.path.join(self.game, f)
+            write(path, "other loader")
+            with self.subTest(f):
+                before = sorted(os.listdir(self.game))
+                for args in ((), ("--dry-run",)):
+                    r = self.run_sh("play.sh", *args)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn(f"違う {f}", r.stderr)
+                    self.assertIn("install.sh", r.stderr)
+                self.assertEqual(read(path), "other loader")
+                self.assertNothingDone(before)
+            os.remove(path)
+
+    def test_install_replaces_foreign_file_with_backup(self):
+        write(os.path.join(self.game, "winhttp.dll"), "other loader")
+        r = self.run_sh("install.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertInstalled()
+        baks = [f for f in os.listdir(self.game) if f.startswith("winhttp.dll.bak_")]
+        self.assertEqual([read(os.path.join(self.game, f)) for f in baks], ["other loader"])
+
+    def test_dry_run_does_not_install(self):
+        before = sorted(os.listdir(self.game))
+        self.assertIn("まだ", self.field(self.dry(), "導入"))
+        self.assertNothingDone(before)
+
+    def test_not_installed_while_game_is_running(self):
+        self.set_running("steam", "ROUNDS.exe")
+        before = sorted(os.listdir(self.game))
+        self.assertEqual(self.run_sh("play.sh").returncode, 1)
+        self.assertNothingDone(before)
+
+
 class FallbackTest(Base):
     def assertApplaunched(self, reason):
         self.assertIn("方式: Steam 経由", self.dry().stdout)

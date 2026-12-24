@@ -47,6 +47,30 @@ find_game() {
 
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
 
+# ゲームフォルダに 2 ファイルを置く。play は winhttp.dll の有無で導入済みか判断するので、winhttp.dll は最後に置く
+install_files() {
+  local f bak
+  for f in doorstop_config.ini winhttp.dll; do
+    if [ -f "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
+      bak="$GAME/$f.bak_$(date +%Y%m%d%H%M%S)"
+      mv "$GAME/$f" "$bak"; echo "既存の $f を $bak に退避しました"
+    fi
+    cp "$GAME_FILES/$f" "$GAME/$f"
+  done
+}
+
+# 導入済みなら 0、未導入なら 1。このパック以外のファイルがあるときは、勝手に置き換えずに止まる
+check_installed() {
+  local f
+  same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" && return 0
+  for f in winhttp.dll doorstop_config.ini; do
+    if [ -e "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
+      die "ゲームフォルダに、このパックのものと違う $f があります（ほかの mod ローダーや別の版のパックなど）。置き換えてよければ install.sh を実行してください（元のファイルは退避されます）: $GAME/$f"
+    fi
+  done
+  return 1
+}
+
 steam_cmd() {
   if command -v steam >/dev/null 2>&1; then echo steam
   elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then echo "flatpak run com.valvesoftware.Steam"
@@ -241,6 +265,7 @@ launch_fallback() {
 
 dry_run() {
   echo "[ドライラン] 起動も mod の同期もしません"
+  if [ "$INSTALLED" = 0 ]; then echo "導入: まだ（実際の起動では、先に $GAME へ 2 ファイルを置きます）"; fi
   if build_direct_command; then
     echo "方式: Proton 直接実行"
     echo "Proton: $PROTON（$PROTON_WHY）"
@@ -258,13 +283,7 @@ case "${1:-}" in
   install)
     find_game || die "ROUNDS のインストール先が見つかりません"
     echo "ROUNDS のフォルダ: $GAME"
-    for f in winhttp.dll doorstop_config.ini; do
-      if [ -f "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
-        bak="$GAME/$f.bak_$(date +%Y%m%d%H%M%S)"
-        mv "$GAME/$f" "$bak"; echo "既存の $f を $bak に退避しました"
-      fi
-      cp "$GAME_FILES/$f" "$GAME/$f"
-    done
+    install_files
     echo
     echo "導入しました。bash play.sh で mod 入り ROUNDS が起動します。"
     echo "(Steam から普通に起動した場合は今まで通り mod なしです。Steam 側の設定は要りません)"
@@ -273,7 +292,7 @@ case "${1:-}" in
   play)
     [ -f "$PRELOADER" ] || die "BepInEx が見つかりません: $PRELOADER"
     find_game || die "ROUNDS のインストール先が見つかりません"
-    same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" || die "先に install.sh を実行してください"
+    if check_installed; then INSTALLED=1; else INSTALLED=0; fi
     APPLAUNCH=(-applaunch "$APPID" --doorstop-enable true --doorstop-target "$(win_path "$PRELOADER")")
     case "${2:-}" in
       "") ;;
@@ -281,6 +300,10 @@ case "${1:-}" in
       *) die "play で使えるオプションは --dry-run だけです: $2";;
     esac
     if running ROUNDS.exe; then die "ROUNDS がすでに起動しています。終了してからもう一度実行してください"; fi
+    if [ "$INSTALLED" = 0 ]; then
+      echo "初回の導入をします。ROUNDS のフォルダ: $GAME"
+      install_files
+    fi
     if [ -f "$ROOT/tools/sync_modules.sh" ]; then bash "$ROOT/tools/sync_modules.sh" "$ROOT" || die "追加 mod の同期に失敗しました"; fi
     if build_direct_command && ensure_steam; then launch_direct; else launch_fallback; fi
     ;;
