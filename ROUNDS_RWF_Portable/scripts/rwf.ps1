@@ -57,6 +57,51 @@ function Test-Installed($game) {
     return $false
 }
 
+# このパックの 2 ファイルを消し、install が退避した元のファイルがあれば一番新しいものを戻す
+function Remove-GameFiles($game) {
+    foreach ($f in 'winhttp.dll', 'doorstop_config.ini') {
+        $dst = Join-Path $game $f
+        if (Test-SameFile (Join-Path $GameFiles $f) $dst) {
+            Remove-Item -LiteralPath $dst
+            Write-Host "$f を削除しました"
+            $bak = Get-ChildItem -LiteralPath $game -Filter "$f.bak_*" -File | Sort-Object Name | Select-Object -Last 1
+            if ($bak) {
+                Move-Item -LiteralPath $bak.FullName -Destination $dst
+                Write-Host "退避していた元の $f を戻しました（$($bak.Name)）"
+            }
+        } elseif (Test-Path -LiteralPath $dst) {
+            Write-Host "$f はこのパッケージ以外のもの (r2modman など) なので残しました"
+        }
+        Get-ChildItem -LiteralPath $game -Filter "$f.bak_*" -File | ForEach-Object {
+            Write-Host "注意: 退避ファイルが残っています。不要なら手で削除してください: $($_.FullName)" -ForegroundColor Yellow
+        }
+    }
+}
+
+# 確認してから、このパックのフォルダごとゴミ箱へ移す
+function Invoke-TrashOffer {
+    Write-Host ''
+    Write-Host 'このパックのフォルダもゴミ箱に入れますか？ 追加した mod と設定も一緒に入ります。'
+    Write-Host "  $Root"
+    $answer = Read-Host '入れる場合は y を入力してください [y/N]'
+    if ($answer -notin 'y', 'yes') {
+        Write-Host 'フォルダは残しました。不要になったら、フォルダごとゴミ箱に入れてください。'
+        return
+    }
+    try {
+        # 自分がフォルダを使用中にしないよう、作業フォルダを外へ移す
+        Set-Location $env:TEMP
+        [Environment]::CurrentDirectory = $env:TEMP
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        # AllDialogs: ゴミ箱が使えず完全削除になる場合は、Windows が確認を出す
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($Root, 'AllDialogs', 'SendToRecycleBin', 'ThrowException')
+        if (Test-Path -LiteralPath $Root) { throw 'フォルダが残っています' }
+        Write-Host 'フォルダをゴミ箱に入れました。'
+    } catch {
+        Write-Host "注意: ゴミ箱に移せませんでした（$($_.Exception.Message)）。フォルダを開いている画面を閉じて、手でゴミ箱に入れてください: $Root" -ForegroundColor Yellow
+    }
+}
+
 switch ($Action) {
     'install' {
         $game = Get-GameDir
@@ -85,15 +130,9 @@ switch ($Action) {
     }
     'uninstall' {
         $game = Get-GameDir
-        foreach ($f in 'winhttp.dll', 'doorstop_config.ini') {
-            $dst = Join-Path $game $f
-            if (Test-SameFile (Join-Path $GameFiles $f) $dst) {
-                Remove-Item $dst
-                Write-Host "$f を削除しました"
-            } elseif (Test-Path $dst) {
-                Write-Host "$f はこのパッケージ以外のもの (r2modman など) なので残しました"
-            }
-        }
-        Write-Host 'ゲームフォルダから取り除きました。このフォルダごと削除すれば完全に消えます。'
+        if (Get-Process -Name ROUNDS -ErrorAction SilentlyContinue) { throw 'ROUNDS が起動しています。終了してからもう一度実行してください。' }
+        Remove-GameFiles $game
+        Write-Host 'ゲームフォルダの片付けが終わりました。'
+        Invoke-TrashOffer
     }
 }

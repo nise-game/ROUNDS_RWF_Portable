@@ -71,6 +71,42 @@ check_installed() {
   return 1
 }
 
+# このパックの 2 ファイルを消し、install が退避した元のファイルがあれば一番新しいものを戻す
+remove_files() {
+  local f b bak
+  for f in winhttp.dll doorstop_config.ini; do
+    if same_file "$GAME_FILES/$f" "$GAME/$f"; then
+      rm "$GAME/$f"; echo "$f を削除しました"
+      bak=""
+      for b in "$GAME/$f.bak_"*; do [ -f "$b" ] && bak="$b"; done
+      if [ -n "$bak" ]; then mv "$bak" "$GAME/$f"; echo "退避していた元の $f を戻しました（${bak##*/}）"; fi
+    elif [ -f "$GAME/$f" ]; then echo "$f はこのパッケージ以外のものなので残しました"; fi
+    for b in "$GAME/$f.bak_"*; do
+      if [ -f "$b" ]; then echo "注意: 退避ファイルが残っています。不要なら手で削除してください: $b"; fi
+    done
+  done
+}
+
+# 確認してから、このパックのフォルダごとゴミ箱へ移す。完全削除はしない
+offer_trash() {
+  local answer="" ok=0
+  echo
+  echo "このパックのフォルダもゴミ箱に入れますか？ 追加した mod と設定も一緒に入ります。"
+  echo "  $ROOT"
+  printf '入れる場合は y を入力してください [y/N]: '
+  read -r answer || true
+  echo
+  case "$answer" in
+    y|Y|yes|YES) ;;
+    *) echo "フォルダは残しました。不要になったら、フォルダごとゴミ箱に入れてください。"; return 0;;
+  esac
+  cd /
+  if command -v gio >/dev/null 2>&1; then gio trash "$ROOT" && ok=1
+  elif command -v trash-put >/dev/null 2>&1; then trash-put "$ROOT" && ok=1; fi
+  if [ "$ok" = 1 ] && [ ! -e "$ROOT" ]; then echo "フォルダをゴミ箱に入れました。"
+  else echo "注意: ゴミ箱に移せませんでした。フォルダを手でゴミ箱に入れてください: $ROOT" >&2; fi
+}
+
 steam_cmd() {
   if command -v steam >/dev/null 2>&1; then echo steam
   elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then echo "flatpak run com.valvesoftware.Steam"
@@ -309,12 +345,11 @@ case "${1:-}" in
     ;;
   uninstall)
     find_game || die "ROUNDS のインストール先が見つかりません"
-    for f in winhttp.dll doorstop_config.ini; do
-      if same_file "$GAME_FILES/$f" "$GAME/$f"; then rm "$GAME/$f"; echo "$f を削除しました"
-      elif [ -f "$GAME/$f" ]; then echo "$f はこのパッケージ以外のものなので残しました"; fi
-    done
-    echo "ゲームフォルダから取り除きました。このフォルダごと削除すれば完全に消えます。"
+    if running ROUNDS.exe; then die "ROUNDS が起動しています。終了してからもう一度実行してください"; fi
+    remove_files
+    echo "ゲームフォルダの片付けが終わりました。"
     echo "(以前の版の案内で Steam の起動オプションに WINEDLLOVERRIDES=... を貼った場合は、それも消してください)"
+    offer_trash
     ;;
   *)
     echo "使い方: bash $0 install|play [--dry-run]|uninstall"; exit 1;;
