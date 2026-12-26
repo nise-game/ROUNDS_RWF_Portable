@@ -47,7 +47,7 @@ find_game() {
 
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
 
-# ゲームフォルダに 2 ファイルを置く。play は winhttp.dll の有無で導入済みか判断するので、winhttp.dll は最後に置く
+# ゲームフォルダに 2 ファイルを置く。途中で失敗しても導入済みと誤認しないよう、winhttp.dll は最後に置く
 install_files() {
   local f bak
   for f in doorstop_config.ini winhttp.dll; do
@@ -59,16 +59,19 @@ install_files() {
   done
 }
 
-# 導入済みなら 0、未導入なら 1。このパック以外のファイルがあるときは、勝手に置き換えずに止まる
+# 導入済みなら 0、未導入なら 1。2 ファイルとも一致したときだけ導入済みとし、
+# 片方だけ欠けていれば未導入（不足分を配置する）。このパック以外のファイルが
+# あるときは、勝手に置き換えずに止まる（winhttp.dll が同一でも ini が違えば止まる）
 check_installed() {
-  local f
-  same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" && return 0
+  local f all=1
   for f in winhttp.dll doorstop_config.ini; do
-    if [ -e "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
+    if same_file "$GAME_FILES/$f" "$GAME/$f"; then continue; fi
+    if [ -e "$GAME/$f" ]; then
       die "ゲームフォルダに、このパックのものと違う $f があります（ほかの mod ローダーや別の版のパックなど）。置き換えてよければ install.sh を実行してください（元のファイルは退避されます）: $GAME/$f"
     fi
+    all=0
   done
-  return 1
+  [ "$all" = 1 ]
 }
 
 # このパックの 2 ファイルを消し、install が退避した元のファイルがあれば一番新しいものを戻す

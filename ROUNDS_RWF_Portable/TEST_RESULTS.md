@@ -440,3 +440,16 @@ Windows の `rwf.ps1` は、偽の Steam フォルダと偽の `steam.exe` を�
 - ROUNDS が起動中なら何もしない。
 
 Windows は、偽の Steam フォルダと `uninstall.bat` で、復元・「残す」・本物のゴミ箱への移動を手動で確認した。Linux の本物のゴミ箱（`gio trash`）は未確認。
+
+## レビュー指摘の修正（2026-12-26）
+
+導入判定が `winhttp.dll` の一致だけで決まっていたため、手動 BepInExPack のように
+`winhttp.dll` が同一で `doorstop_config.ini` だけ違う環境では競合検知を素通りし、
+`uninstall` で既存の `winhttp.dll` を消してしまう問題があった。2 ファイルとも
+一致したときだけ導入済みとし、片方だけ欠けていれば不足分を配置するよう、
+`rwf.sh` / `rwf.ps1` の両方を直した。あわせて Windows の `play` にも
+ROUNDS 起動中チェックを追加した（Linux 版・uninstall と同じ挙動）。
+
+`tests/test_launch.py` に 2 件を追加し、32 件すべて成功
+（`tests/test_tools.py` の 9 件も成功）。Windows の `rwf.ps1` は静的確認のみで、
+実機の ROUNDS では未確認。

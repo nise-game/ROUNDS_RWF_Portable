@@ -31,7 +31,7 @@ function Test-SameFile($a, $b) {
     (Test-Path $a) -and (Test-Path $b) -and ((Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash)
 }
 
-# ゲームフォルダに 2 ファイルを置く。play は winhttp.dll の有無で導入済みか判断するので、winhttp.dll は最後に置く
+# ゲームフォルダに 2 ファイルを置く。途中で失敗しても導入済みと誤認しないよう、winhttp.dll は最後に置く
 function Install-GameFiles($game) {
     foreach ($f in 'doorstop_config.ini', 'winhttp.dll') {
         $dst = Join-Path $game $f
@@ -47,14 +47,17 @@ function Install-GameFiles($game) {
 
 # 導入済みなら $true、未導入なら $false。このパック以外のファイルがあるときは、勝手に置き換えずに止まる
 function Test-Installed($game) {
-    if (Test-SameFile (Join-Path $GameFiles 'winhttp.dll') (Join-Path $game 'winhttp.dll')) { return $true }
+    # 2 ファイルとも一致したときだけ導入済み。片方だけ欠けていれば未導入として不足分を配置する
+    $all = $true
     foreach ($f in 'winhttp.dll', 'doorstop_config.ini') {
         $dst = Join-Path $game $f
-        if ((Test-Path $dst) -and -not (Test-SameFile (Join-Path $GameFiles $f) $dst)) {
+        if (Test-SameFile (Join-Path $GameFiles $f) $dst) { continue }
+        if (Test-Path $dst) {
             throw "ゲームフォルダに、このパックのものと違う $f があります（ほかの mod ローダーや別の版のパックなど）。置き換えてよければ install.bat を実行してください（元のファイルは退避されます）: $dst"
         }
+        $all = $false
     }
-    return $false
+    return $all
 }
 
 # このパックの 2 ファイルを消し、install が退避した元のファイルがあれば一番新しいものを戻す
@@ -112,6 +115,7 @@ switch ($Action) {
         Write-Host '(Steam から普通に起動した場合は今まで通り mod なしです)'
     }
     'play' {
+        if (Get-Process -Name ROUNDS -ErrorAction SilentlyContinue) { throw 'ROUNDS がすでに起動しています。終了してからもう一度実行してください。' }
         if (-not (Test-Path $Preloader)) { throw "BepInEx が見つかりません: $Preloader" }
         $game = Get-GameDir
         if (-not (Test-Installed $game)) {

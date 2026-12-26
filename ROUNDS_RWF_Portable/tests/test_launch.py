@@ -318,6 +318,30 @@ class AutoInstallTest(Base):
                 self.assertNothingDone(before)
             os.remove(path)
 
+    def test_matching_winhttp_with_foreign_ini_is_not_replaced(self):
+        # 手動 BepInExPack のように winhttp.dll だけ同一で ini が違う場合も止まる
+        shutil.copyfile(os.path.join(PACK, "game_files", "winhttp.dll"),
+                        os.path.join(self.game, "winhttp.dll"))
+        write(os.path.join(self.game, "doorstop_config.ini"), "other loader")
+        before = sorted(os.listdir(self.game))
+        for args in ((), ("--dry-run",)):
+            r = self.run_sh("play.sh", *args)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("違う doorstop_config.ini", r.stderr)
+            self.assertIn("install.sh", r.stderr)
+        self.assertEqual(read(os.path.join(self.game, "doorstop_config.ini")), "other loader")
+        self.assertNothingDone(before)
+
+    def test_matching_winhttp_with_missing_ini_installs_ini(self):
+        shutil.copyfile(os.path.join(PACK, "game_files", "winhttp.dll"),
+                        os.path.join(self.game, "winhttp.dll"))
+        r = self.run_sh("play.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("初回の導入", r.stdout)
+        self.assertInstalled()
+        self.wait_for(self.h("proton_args"))
+        self.assertNotIn("初回の導入", self.run_sh("play.sh").stdout)
+
     def test_install_replaces_foreign_file_with_backup(self):
         write(os.path.join(self.game, "winhttp.dll"), "other loader")
         r = self.run_sh("install.sh")
