@@ -61,7 +61,7 @@ Linux で以前の版の案内どおり Steam の起動オプションを設定�
 - UnboundLib 4.2.7（Bknibb 版・ROUNDS v1.1.2 対応 https://github.com/Bknibb/UnboundLib）
     MMHook（MMHOOK_Assembly-CSharp.dll）と Octokit.dll は UnboundLib 4.2.7 に同梱のもの
 - RoundsWithFriends 3.0.10（Bknibb 版・ROUNDS v1.1.2 対応 https://github.com/Bknibb/RoundsWithFriends）
-- RoundsJPSettings 1.2.1（自作。ソースは source\RoundsJPSettings）
+- RoundsJPSettings 1.2.2（自作。ソースは source\RoundsJPSettings）
 
 ※ Thunderstore にある元の UnboundLib 3.x / RoundsWithFriends 2.2.2 / MMHook 1.0.0 は
   現行版 ROUNDS では動きません（メニューで文字が消えて操作できなくなります）。
@@ -85,6 +85,8 @@ BepInEx\config\local.rounds.jpsettings.cfg を直接書き換えても OK です
   勝利までのラウンド数            1〜20     5
   開始サイドを固定する            オン/オフ  オフ（RWF は毎ラウンド左右がランダム。
                                                 オンでチーム番号の小さい順に左から）
+  弾道予測線（初心者向け）        オン/オフ  オフ（自分の弾の軌道を線で表示。
+                                                チーム別ルールではチームごとに変えられます）
   英語表示を日本語にする          オン/オフ  オン
 
 - オンラインではホストの設定が全員に使われます（ただし全員がこの mod を入れている必要があります）。

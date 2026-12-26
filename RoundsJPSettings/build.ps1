@@ -17,6 +17,7 @@ $refs = @(
     "$managed\mscorlib.dll", "$managed\System.dll", "$managed\System.Core.dll", "$managed\netstandard.dll",
     "$managed\Assembly-CSharp.dll", "$managed\UnityEngine.dll", "$managed\UnityEngine.CoreModule.dll",
     "$managed\UnityEngine.UI.dll", "$managed\UnityEngine.UIModule.dll", "$managed\UnityEngine.TextRenderingModule.dll",
+    "$managed\UnityEngine.Physics2DModule.dll", "$managed\UnityEngine.InputLegacyModule.dll", "$managed\InControl.dll",
     "$managed\Unity.TextMeshPro.dll", "$managed\UnityEngine.TextCoreFontEngineModule.dll","$managed\PhotonUnityNetworking.dll", "$managed\PhotonRealtime.dll", "$managed\Photon3Unity3D.dll",
     "$bep\core\BepInEx.dll", "$bep\core\0Harmony.dll",
     "$bep\plugins\UnboundLib\UnboundLib.dll"
@@ -24,7 +25,7 @@ $refs = @(
 $out = Join-Path $here 'bin\RoundsJPSettings.dll'
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$args = @('/nologo', '/codepage:65001', '/target:library', '/optimize+', '/nostdlib+', '/noconfig', "/out:$out") + ($refs | ForEach-Object { "/reference:$_" }) + @((Join-Path $here 'src\*.cs'))
+$args = @('/nologo', '/codepage:65001', '/target:library', '/optimize+', '/nostdlib+', '/noconfig', "/out:$out") + ($refs | ForEach-Object { "/reference:$_" }) + @((Join-Path $portable 'source\RoundsJPSettings\*.cs'))
 & $csc @args
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
