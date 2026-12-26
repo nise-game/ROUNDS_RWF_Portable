@@ -3,6 +3,7 @@
 //  - 表示されるカード候補の枚数 (Draw N Cards 相当)
 //  - ラウンド取得に必要なポイント数 / 試合に勝つのに必要なラウンド数
 //  - 上の4つをチームごとに上書きする非対称ルール (詳しくは DESIGN.md)
+//  - 初心者向けの弾道予測線 (チームごとに ON/OFF できる)
 //  - RWF / UnboundLib の英語表示を日本語化
 //
 // Pick N Cards / Draw N Cards (Pykess, GPL-3.0, https://github.com/pdcook/PickNCards) の手法を参考にしています。
@@ -39,7 +40,7 @@ namespace RoundsJPSettings
     {
         public const string ModId = "local.rounds.jpsettings";
         public const string ModName = "RoundsJPSettings";
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
 
         internal const int MaxPicks = 5;
         internal const int MaxDraws = 20;
@@ -52,6 +53,7 @@ namespace RoundsJPSettings
         internal static ConfigEntry<int> RoundsConfig;
         internal static ConfigEntry<bool> TranslateConfig;
         internal static ConfigEntry<bool> FixedSidesConfig;
+        internal static ConfigEntry<int> TrajectoryGuideConfig;
 
         // 実際に使う値 (オンラインではホストの値で上書きされる)
         internal static int picks = 1;
@@ -59,6 +61,7 @@ namespace RoundsJPSettings
         internal static int points = 2;
         internal static int rounds = 5;
         internal static bool fixedSides = false;
+        internal static int trajectoryGuide = 0; // 弾道予測線の共通値 (0=OFF, 1=ON。オンラインではホストの値)
 
         internal static ConfigEntry<bool> LobbyPanelConfig;
         internal static ConfigEntry<bool> HideLinksConfig;
@@ -77,11 +80,12 @@ namespace RoundsJPSettings
             PointsConfig = Config.Bind("Game", "PointsToWinRound", 2, "1ラウンドを取るのに必要なポイント数 (1-10, 標準 2)");
             RoundsConfig = Config.Bind("Game", "RoundsToWinGame", 5, "試合に勝つのに必要なラウンド数 (1-20, 標準 5。RWF デスマッチの標準は 3)");
             FixedSidesConfig = Config.Bind("Game", "FixedSides", false, "毎ラウンドの開始サイドを固定する (チーム番号の小さい順に左から。RWF は標準ではランダム)");
+            TrajectoryGuideConfig = Config.Bind("Game", "TrajectoryGuide", 0, "初心者向けの弾道予測線。自分の弾の軌道を線で表示する (0=OFF, 1=ON)。チーム別ルールではチームごとに変えられる");
             TranslateConfig = Config.Bind("Language", "TranslateToJapanese", true, "RWF / UnboundLib の英語表示を日本語にする");
             LobbyPanelConfig = Config.Bind("Lobby", "ShowRulesPanel", true, "ロビー (試合開始前) にルールパネルを出す。ホストはここで設定を変えられる");
             HideLinksConfig = Config.Bind("Lobby", "HideCommunityLinks", true, "UnboundLib が画面右下に出す Discord / Thunderstore のリンクを消す (変更は再起動後に反映)");
             UseTeamRulesConfig = Config.Bind("Game", "UseTeamRules", false, "チーム別ルールを使う (false = 全チーム共通ルール)");
-            TeamOverridesConfig = Config.Bind("Game", "TeamOverrides", "", "チームごとのルール。「チーム色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る (例 0:2,5,2,3;1:1,5,2,5)。ふつうはロビーのルールパネルで変える");
+            TeamOverridesConfig = Config.Bind("Game", "TeamOverrides", "", "チームごとのルール。「チーム色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数,弾道予測線(0/1)」を ; で区切る (例 0:2,5,2,3,1;1:1,5,2,5,0)。ふつうはロビーのルールパネルで変える");
 
             LoadLocalValues();
 
@@ -128,6 +132,7 @@ namespace RoundsJPSettings
             MainMenuOrder.Fix();
             TeamRules.Tick();
             LobbyPanel.Tick();
+            TrajectoryGuide.Tick();
         }
 
         internal static void LoadLocalValues()
@@ -142,6 +147,7 @@ namespace RoundsJPSettings
             points = Mathf.Clamp(PointsConfig.Value, 1, 10);
             rounds = Mathf.Clamp(RoundsConfig.Value, 1, 20);
             fixedSides = FixedSidesConfig.Value;
+            trajectoryGuide = Mathf.Clamp(TrajectoryGuideConfig.Value, 0, 1);
             TeamRules.LoadFromConfig();
         }
 
@@ -238,6 +244,7 @@ namespace RoundsJPSettings
 
             MenuHandler.CreateText(" ", menu, out tmp, 20);
             MenuHandler.CreateToggle(FixedSidesConfig.Value, "Fixed starting sides", menu, delegate (bool b) { FixedSidesConfig.Value = b; LoadLocalValues(); SendSettingsToOthers(); }, 30);
+            MenuHandler.CreateToggle(TrajectoryGuideConfig.Value != 0, "Trajectory guide", menu, delegate (bool b) { TrajectoryGuideConfig.Value = b ? 1 : 0; LoadLocalValues(); SendSettingsToOthers(); }, 30);
             MenuHandler.CreateToggle(TranslateConfig.Value, "Translate to Japanese", menu, delegate (bool b) { TranslateConfig.Value = b; }, 30);
         }
 
@@ -388,7 +395,8 @@ namespace RoundsJPSettings
             "Cards to pick per round",
             "Cards to choose from",
             "Points to win a round",
-            "Rounds to win the game"
+            "Rounds to win the game",
+            "Trajectory guide"
         };
 
         private static GameObject canvasGo;
@@ -823,14 +831,25 @@ namespace RoundsJPSettings
         {
             if (!Plugin.IsHostOrOffline()) return;
             ConfigEntry<int> entry = TeamRules.CommonConfig(rule);
-            entry.Value = Mathf.Clamp(entry.Value + d, TeamRules.Min[rule], TeamRules.Max[rule]);
+            // 弾道予測線は ON/OFF なので、どちらのボタンでも切り替える
+            entry.Value = rule == TeamRules.Trajectory
+                ? 1 - Mathf.Clamp(entry.Value, 0, 1)
+                : Mathf.Clamp(entry.Value + d, TeamRules.Min[rule], TeamRules.Max[rule]);
             Changed();
+        }
+
+        private static string FormatRuleValue(int rule, int value)
+        {
+            return rule == TeamRules.Trajectory ? (value != 0 ? "ON" : "OFF") : value.ToString();
         }
 
         private static void ChangeTeamRule(int color, int rule, int d)
         {
             if (!Plugin.IsHostOrOffline()) return;
-            TeamRules.SetTeamValue(color, rule, TeamRules.ForColor(color, rule) + d);
+            int value = rule == TeamRules.Trajectory
+                ? 1 - TeamRules.ForColor(color, rule)
+                : TeamRules.ForColor(color, rule) + d;
+            TeamRules.SetTeamValue(color, rule, value);
             Changed();
         }
 
@@ -899,7 +918,7 @@ namespace RoundsJPSettings
                 {
                     foreach (CommonRow r in commonRows)
                     {
-                        string v = TeamRules.Common(r.rule).ToString();
+                        string v = FormatRuleValue(r.rule, TeamRules.Common(r.rule));
                         if (v != r.shown)
                         {
                             r.shown = v;
@@ -907,7 +926,7 @@ namespace RoundsJPSettings
                         }
                         if (r.buttons.activeSelf != host) r.buttons.SetActive(host);
                     }
-                    bodyHeight = 4 * RowHeight;
+                    bodyHeight = TeamRules.RuleCount * RowHeight;
                 }
                 else
                 {
@@ -933,10 +952,10 @@ namespace RoundsJPSettings
                         panelWidth = Mathf.Max(MinPanelWidth, 20f + TeamLabelWidth + teams.Count * colWidth + 20f);
 
                         // 行ごとにチーム間で値が違うか調べて色分けする
-                        bool[] rowDiffers = new bool[4];
+                        bool[] rowDiffers = new bool[TeamRules.RuleCount];
                         if (teams.Count >= 2)
                         {
-                            for (int rule = 0; rule < 4; rule++)
+                            for (int rule = 0; rule < TeamRules.RuleCount; rule++)
                             {
                                 int first = TeamRules.ForColor(teams[0], rule);
                                 for (int i = 1; i < teams.Count; i++)
@@ -952,7 +971,7 @@ namespace RoundsJPSettings
 
                         foreach (TeamCell cell in teamCells)
                         {
-                            string v = TeamRules.ForColor(cell.color, cell.rule).ToString();
+                            string v = FormatRuleValue(cell.rule, TeamRules.ForColor(cell.color, cell.rule));
                             bool diff = rowDiffers[cell.rule];
                             if (v != cell.shown || diff != cell.diffShown)
                             {
@@ -964,7 +983,7 @@ namespace RoundsJPSettings
                             bool can = host && TeamRules.RuleAvailable(cell.rule);
                             if (cell.buttons.activeSelf != can) cell.buttons.SetActive(can);
                         }
-                        bodyHeight = TeamHeaderHeight + 4 * RowHeight;
+                        bodyHeight = TeamHeaderHeight + TeamRules.RuleCount * RowHeight;
                     }
                 }
 
@@ -1097,8 +1116,8 @@ namespace RoundsJPSettings
                 Shrink(ht, 22f);
             }
 
-            // 4ルールの行
-            for (int rule = 0; rule < 4; rule++)
+            // ルールの行
+            for (int rule = 0; rule < TeamRules.RuleCount; rule++)
             {
                 float y = -BodyTop - TeamHeaderHeight - rule * RowHeight;
                 TextMeshProUGUI lt = MakeText(teamGridGo.transform, RuleLabels[rule],
@@ -1288,7 +1307,7 @@ namespace RoundsJPSettings
             // 共通ルール本体 (1列)
             commonBodyGo = MakeGroup(panel, "CommonBody");
             commonRows.Clear();
-            for (int rule = 0; rule < 4; rule++)
+            for (int rule = 0; rule < TeamRules.RuleCount; rule++)
             {
                 int r = rule;
                 float y = -BodyTop - rule * RowHeight;
@@ -1362,7 +1381,7 @@ namespace RoundsJPSettings
     //  チームごとのルール (非対称ルール)
     //
     //  共通ルールモード時は全チームが Plugin.picks 等の共通値を使う。
-    //  チーム別ルールモード時は各チーム (colorID) が4項目すべての値を独立して持ち、
+    //  チーム別ルールモード時は各チーム (colorID) が全項目の値を独立して持ち、
     //  共通値と同じ値に設定しても上書き解除にならない。
     //
     //  オンラインではホストのチーム別ルール文字列をルームのプロパティに載せ、全員がそれを読む。
@@ -1375,14 +1394,16 @@ namespace RoundsJPSettings
         internal const int Draws = 1;
         internal const int Points = 2;
         internal const int Rounds = 3;
-        private const int RuleCount = 4;
+        internal const int Trajectory = 4; // 弾道予測線 (0=OFF, 1=ON)
+        internal const int RuleCount = 5;
         private const int Inherit = -1; // 旧1.1.0形式の "-" 読み込み互換用
 
-        internal static readonly int[] Min = { 0, 1, 1, 1 };
-        internal static readonly int[] Max = { Plugin.MaxPicks, Plugin.MaxDraws, 10, 20 };
+        internal static readonly int[] Min = { 0, 1, 1, 1, 0 };
+        internal static readonly int[] Max = { Plugin.MaxPicks, Plugin.MaxDraws, 10, 20, 1 };
 
         private const string RoomKey = "RoundsJPSettings.TeamOverrides"; // ルーム: チーム別ルールの文字列 (空 = 共通ルール)
         private const string PlayerKey = "RoundsJPSettings.TeamRules";   // 各プレイヤー: 対応版の印
+        private const string TrajectoryKey = "RoundsJPSettings.TrajectoryGuide"; // ルーム: 弾道予測線の共通値 (0/1)。RPC の引数を変えられないのでこちらで配る
 
         // 今有効なチーム別の値。色の番号 → ルールごとの値 (Inherit は旧ホスト互換で共通値扱い)
         private static Dictionary<int, int[]> current = new Dictionary<int, int[]>();
@@ -1412,6 +1433,7 @@ namespace RoundsJPSettings
                 case Picks: return Plugin.picks;
                 case Draws: return Plugin.draws;
                 case Points: return Plugin.points;
+                case Trajectory: return Plugin.trajectoryGuide;
                 default: return Plugin.rounds;
             }
         }
@@ -1423,6 +1445,7 @@ namespace RoundsJPSettings
                 case Picks: return Plugin.PicksConfig;
                 case Draws: return Plugin.DrawsConfig;
                 case Points: return Plugin.PointsConfig;
+                case Trajectory: return Plugin.TrajectoryGuideConfig;
                 default: return Plugin.RoundsConfig;
             }
         }
@@ -1529,8 +1552,9 @@ namespace RoundsJPSettings
         }
 
         // ---------- 文字列との変換 ----------
-        // 「色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数」を ; で区切る。
-        // 例: 0:2,5,2,3;1:1,5,2,5 (1.1.0 との互換のため "-" も読み込み時は共通値として解釈)
+        // 「色の番号:カード枚数,候補の枚数,ポイント数,ラウンド数,弾道予測線」を ; で区切る。
+        // 例: 0:2,5,2,3,1;1:1,5,2,5,0 (1.1.0 との互換のため "-" も読み込み時は共通値として解釈。
+        // 旧版は5項目目を知らないので読み飛ばし、旧版の文字列では5項目目が共通値になる)
         private static string Encode(Dictionary<int, int[]> data)
         {
             List<string> entries = new List<string>();
@@ -1575,7 +1599,7 @@ namespace RoundsJPSettings
         }
 
         // ---------- 変更 (ホスト / オフライン) ----------
-        // 指定したチームに全4項目の明示値がなければ、現在の共通値から初期化する (既存の明示値は変えない)
+        // 指定したチームに全項目の明示値がなければ、現在の共通値から初期化する (既存の明示値は変えない)
         internal static void EnsureTeamsInitialized(IEnumerable<int> colors)
         {
             if (!Plugin.IsHostOrOffline() || colors == null) return;
@@ -1711,6 +1735,11 @@ namespace RoundsJPSettings
                 everyoneSupports = false; // 次の部屋で確かめ直す
                 unsupportedSince = -1f;
                 remoteTeamMode = false;
+                // 前の部屋でホストから受け取った共通値を、自分の設定に戻す
+                if (Plugin.TrajectoryGuideConfig != null)
+                {
+                    Plugin.trajectoryGuide = Mathf.Clamp(Plugin.TrajectoryGuideConfig.Value, 0, 1);
+                }
                 LoadFromConfig();
                 return;
             }
@@ -1757,6 +1786,11 @@ namespace RoundsJPSettings
                 object room = PhotonNetwork.CurrentRoom;
                 string published = GetProperty(room, RoomKey) as string;
                 if ((published ?? "") != currentText) SetProperty(room, RoomKey, currentText);
+                object publishedTrajectory = GetProperty(room, TrajectoryKey);
+                if (!(publishedTrajectory is int) || (int)publishedTrajectory != Plugin.trajectoryGuide)
+                {
+                    SetProperty(room, TrajectoryKey, Plugin.trajectoryGuide);
+                }
             }
             catch (Exception e)
             {
@@ -1770,14 +1804,19 @@ namespace RoundsJPSettings
             if (!Online() || PhotonNetwork.IsMasterClient) return;
             try
             {
-                string text = GetProperty(PhotonNetwork.CurrentRoom, RoomKey) as string;
+                object room = PhotonNetwork.CurrentRoom;
+                string text = GetProperty(room, RoomKey) as string;
                 remoteTeamMode = !string.IsNullOrEmpty(text);
                 SetCurrent(text);
+                // 旧バージョンのホストは載せていないので、その場合は OFF
+                object trajectory = GetProperty(room, TrajectoryKey);
+                Plugin.trajectoryGuide = trajectory is int ? Mathf.Clamp((int)trajectory, 0, 1) : 0;
             }
             catch (Exception e)
             {
                 remoteTeamMode = false;
                 SetCurrent("");
+                Plugin.trajectoryGuide = 0;
                 SyncFailed(e);
             }
         }
@@ -1870,6 +1909,208 @@ namespace RoundsJPSettings
                 matchRounds = new Targets(roundsBefore + Plugin.rounds);
                 UnityEngine.Debug.LogError("[RoundsJPSettings] 「続ける」のチームごとの目標を決められません (共通値を使います): " + e);
             }
+        }
+    }
+
+    // =====================================================================
+    //  弾道予測線 (初心者向けオプション)
+    //
+    //  ルールで ON になっているチームのローカルプレイヤーにだけ、自分の弾の
+    //  軌道を半透明の線で出す。他人の照準は見えない。弾の動きは MoveTransform
+    //  と同じ計算 (初速・重力・ドラッグ) を銃のステータスから再現し、壁に
+    //  当たるところで止める。反射カードがあれば反射先も続けて描く。
+    //  散布 (spread) やホーミング等の特殊な弾の動きまでは再現しない。
+    // =====================================================================
+    internal static class TrajectoryGuide
+    {
+        private const float StepSeconds = 1f / 60f;
+        private const float MaxSeconds = 1.6f;
+        private const int MaxReflects = 8;
+        private const float LineZ = -1f; // プレイヤーより手前に描く
+
+        private static readonly Dictionary<int, LineRenderer> lines = new Dictionary<int, LineRenderer>();
+        private static readonly RaycastHit2D[] hitCache = new RaycastHit2D[64];
+        private static readonly List<Vector3> points = new List<Vector3>();
+        private static readonly Dictionary<int, Color> lineColors = new Dictionary<int, Color>();
+        private static Material lineMaterial;
+        private static bool failed = false;
+
+        // Plugin.Update から呼ぶ
+        internal static void Tick()
+        {
+            if (failed) return;
+            try
+            {
+                UpdateLines();
+            }
+            catch (Exception e)
+            {
+                failed = true;
+                HideAll();
+                UnityEngine.Debug.LogError("[RoundsJPSettings] 弾道予測線を停止: " + e);
+            }
+        }
+
+        private static void UpdateLines()
+        {
+            HashSet<int> active = new HashSet<int>();
+            bool battle = GameManager.instance != null && GameManager.instance.isPlaying && GameManager.instance.battleOngoing;
+            if (battle && PlayerManager.instance != null && PlayerManager.instance.players != null)
+            {
+                foreach (Player player in PlayerManager.instance.players)
+                {
+                    if (player == null || player.data == null || !player.IsLocal) continue;
+                    if (!player.data.isPlaying || player.data.dead) continue;
+                    if (TeamRules.ForPlayer(player.PlayerID, TeamRules.Trajectory) == 0) continue;
+                    if (Draw(player)) active.Add(player.PlayerID);
+                }
+            }
+            foreach (KeyValuePair<int, LineRenderer> pair in lines)
+            {
+                if (pair.Value != null && pair.Value.gameObject.activeSelf != active.Contains(pair.Key))
+                {
+                    pair.Value.gameObject.SetActive(active.Contains(pair.Key));
+                }
+            }
+        }
+
+        private static void HideAll()
+        {
+            foreach (KeyValuePair<int, LineRenderer> pair in lines)
+            {
+                if (pair.Value != null) pair.Value.gameObject.SetActive(false);
+            }
+        }
+
+        private static LineRenderer LineFor(int playerID)
+        {
+            LineRenderer line;
+            if (lines.TryGetValue(playerID, out line) && line != null) return line;
+            if (lineMaterial == null)
+            {
+                Shader shader = Shader.Find("Sprites/Default");
+                if (shader == null) return null;
+                lineMaterial = new Material(shader);
+            }
+            GameObject go = new GameObject("RoundsJPSettings_TrajectoryGuide");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+            line = go.AddComponent<LineRenderer>();
+            line.material = lineMaterial;
+            line.useWorldSpace = true;
+            line.widthMultiplier = 0.07f;
+            line.numCapVertices = 2;
+            line.sortingOrder = 100;
+            lines[playerID] = line;
+            return line;
+        }
+
+        // 1人分の予測線を描く。描けたら true
+        private static bool Draw(Player player)
+        {
+            Gun gun = player.data.weaponHandler != null ? player.data.weaponHandler.gun : null;
+            if (gun == null || gun.projectiles == null || gun.projectiles.Length == 0) return false;
+            GameObject prefab = gun.projectiles[0] != null ? gun.projectiles[0].objectToSpawn : null;
+            if (prefab == null) return false;
+            MoveTransform move = prefab.GetComponent<MoveTransform>();
+            if (move == null) return false;
+            RayCastTrail trail = prefab.GetComponent<RayCastTrail>();
+            LayerMask mask = trail != null ? (gun.ignoreWalls ? trail.ignoreWallsMask : trail.mask) : (LayerMask)0;
+
+            Vector3 dir = gun.shootPosition != null ? gun.shootPosition.forward : player.data.aimDirection;
+            dir.z = 0f;
+            if (dir.sqrMagnitude < 0.0001f) return false;
+            dir.Normalize();
+
+            // 弾の初速 (Gun.ApplyProjectileStats と PlayerAPI.GetMyBullet の計算に合わせる)
+            Vector3 velocity = dir * (move.localForce.magnitude * gun.projectileSpeed) + move.worldForce * gun.gravity;
+            velocity.z = 0f;
+            float gravity = move.gravity * gun.gravity;
+            float simSpeed = Mathf.Max(0.01f, gun.projectielSimulatonSpeed);
+            float seconds = MaxSeconds;
+            if (gun.destroyBulletAfter > 0f) seconds = Mathf.Min(seconds, gun.destroyBulletAfter);
+            int reflectsLeft = Mathf.Clamp(gun.reflects, 0, MaxReflects);
+
+            Vector3 pos = player.transform.position + dir * 0.55f;
+            pos.z = LineZ;
+            points.Clear();
+            points.Add(pos);
+
+            float elapsed = 0f;
+            while (elapsed < seconds)
+            {
+                elapsed += StepSeconds;
+                // MoveTransform.Update と同じ順序で速度を更新する
+                velocity += gravity * Vector3.down * StepSeconds * simSpeed;
+                if ((velocity.magnitude > 2f || move.allowStop) && velocity.magnitude > gun.dragMinSpeed)
+                {
+                    float dragStep = Mathf.Min(StepSeconds, 0.02f) * simSpeed;
+                    velocity -= velocity * Mathf.Clamp(gun.drag * dragStep, 0f, 1f);
+                }
+                Vector3 next = pos + velocity * StepSeconds * simSpeed;
+                next.z = LineZ;
+
+                RaycastHit2D hit;
+                if (mask != 0 && SegmentHit(pos, next, mask, player.transform.root, out hit))
+                {
+                    Vector3 hitPoint = hit.point;
+                    hitPoint.z = LineZ;
+                    points.Add(hitPoint);
+                    bool hitPlayer = hit.transform != null && hit.transform.root.GetComponent<Player>() != null;
+                    if (reflectsLeft <= 0 || hitPlayer) break;
+                    reflectsLeft--;
+                    velocity = Vector2.Reflect(velocity, hit.normal) * gun.speedMOnBounce;
+                    velocity.z = 0f;
+                    pos = hitPoint + velocity.normalized * 0.05f;
+                    pos.z = LineZ;
+                    continue;
+                }
+                pos = next;
+                points.Add(pos);
+            }
+            if (points.Count < 2) return false;
+
+            LineRenderer line = LineFor(player.PlayerID);
+            if (line == null) return false;
+            Color color = TeamRules.TeamColor(player.colorID());
+            Color shownColor;
+            if (!lineColors.TryGetValue(player.PlayerID, out shownColor) || shownColor != color)
+            {
+                lineColors[player.PlayerID] = color;
+                Gradient gradient = new Gradient();
+                gradient.SetKeys(
+                    new GradientColorKey[] { new GradientColorKey(color, 0f), new GradientColorKey(color, 1f) },
+                    new GradientAlphaKey[] { new GradientAlphaKey(0.65f, 0f), new GradientAlphaKey(0.08f, 1f) });
+                line.colorGradient = gradient;
+            }
+            line.positionCount = points.Count;
+            line.SetPositions(points.ToArray());
+            if (!line.gameObject.activeSelf) line.gameObject.SetActive(true);
+            return true;
+        }
+
+        // 線分 pos→next で最初に当たる壁を探す。自分の体とトリガーは無視する
+        private static bool SegmentHit(Vector3 pos, Vector3 next, LayerMask mask, Transform ownRoot, out RaycastHit2D best)
+        {
+            best = new RaycastHit2D();
+            Vector3 delta = next - pos;
+            float distance = delta.magnitude;
+            if (distance < 0.0001f) return false;
+            int count = Physics2D.RaycastNonAlloc(pos, delta, hitCache, distance, mask);
+            bool found = false;
+            float bestDistance = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit2D hit = hitCache[i];
+                if (hit.transform == null || hit.collider == null || hit.collider.isTrigger) continue;
+                if (hit.transform.root == ownRoot) continue;
+                if (hit.distance < bestDistance)
+                {
+                    bestDistance = hit.distance;
+                    best = hit;
+                    found = true;
+                }
+            }
+            return found;
         }
     }
 
@@ -3090,6 +3331,7 @@ namespace RoundsJPSettings
             { "Points to win a round", "ラウンドを取るのに必要なポイント|ラウンド勝利のポイント数" },
             { "Rounds to win the game", "勝利に必要なラウンド数|勝利までのラウンド数" },
             { "Translate to Japanese", "英語表示を日本語にする|日本語で表示する" },
+            { "Trajectory guide", "弾道予測線（初心者向け）|弾道予測線|弾の軌道ガイド" },
             { "Fixed starting sides", "開始サイドを固定する|チームの左右を固定|毎ラウンド同じ左右から始める|チームの左右を入れかえない|左右を入れかえない|チームの左右：ランダムをオフ" },
             { "RULES", "ゲーム設定|ルール" },
             { "Only the host can change these", "ホストだけが変えられます|ホストのオプション" },
