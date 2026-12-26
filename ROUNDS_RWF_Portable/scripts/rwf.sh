@@ -47,6 +47,69 @@ find_game() {
 
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
 
+# ゲームフォルダに 2 ファイルを置く。途中で失敗しても導入済みと誤認しないよう、winhttp.dll は最後に置く
+install_files() {
+  local f bak
+  for f in doorstop_config.ini winhttp.dll; do
+    if [ -f "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
+      bak="$GAME/$f.bak_$(date +%Y%m%d%H%M%S)"
+      mv "$GAME/$f" "$bak"; echo "既存の $f を $bak に退避しました"
+    fi
+    cp "$GAME_FILES/$f" "$GAME/$f"
+  done
+}
+
+# 導入済みなら 0、未導入なら 1。2 ファイルとも一致したときだけ導入済みとし、
+# 片方だけ欠けていれば未導入（不足分を配置する）。このパック以外のファイルが
+# あるときは、勝手に置き換えずに止まる（winhttp.dll が同一でも ini が違えば止まる）
+check_installed() {
+  local f all=1
+  for f in winhttp.dll doorstop_config.ini; do
+    if same_file "$GAME_FILES/$f" "$GAME/$f"; then continue; fi
+    if [ -e "$GAME/$f" ]; then
+      die "ゲームフォルダに、このパックのものと違う $f があります（ほかの mod ローダーや別の版のパックなど）。置き換えてよければ install.sh を実行してください（元のファイルは退避されます）: $GAME/$f"
+    fi
+    all=0
+  done
+  [ "$all" = 1 ]
+}
+
+# このパックの 2 ファイルを消し、install が退避した元のファイルがあれば一番新しいものを戻す
+remove_files() {
+  local f b bak
+  for f in winhttp.dll doorstop_config.ini; do
+    if same_file "$GAME_FILES/$f" "$GAME/$f"; then
+      rm "$GAME/$f"; echo "$f を削除しました"
+      bak=""
+      for b in "$GAME/$f.bak_"*; do [ -f "$b" ] && bak="$b"; done
+      if [ -n "$bak" ]; then mv "$bak" "$GAME/$f"; echo "退避していた元の $f を戻しました（${bak##*/}）"; fi
+    elif [ -f "$GAME/$f" ]; then echo "$f はこのパッケージ以外のものなので残しました"; fi
+    for b in "$GAME/$f.bak_"*; do
+      if [ -f "$b" ]; then echo "注意: 退避ファイルが残っています。不要なら手で削除してください: $b"; fi
+    done
+  done
+}
+
+# 確認してから、このパックのフォルダごとゴミ箱へ移す。完全削除はしない
+offer_trash() {
+  local answer="" ok=0
+  echo
+  echo "このパックのフォルダもゴミ箱に入れますか？ 追加した mod と設定も一緒に入ります。"
+  echo "  $ROOT"
+  printf '入れる場合は y を入力してください [y/N]: '
+  read -r answer || true
+  echo
+  case "$answer" in
+    y|Y|yes|YES) ;;
+    *) echo "フォルダは残しました。不要になったら、フォルダごとゴミ箱に入れてください。"; return 0;;
+  esac
+  cd /
+  if command -v gio >/dev/null 2>&1; then gio trash "$ROOT" && ok=1
+  elif command -v trash-put >/dev/null 2>&1; then trash-put "$ROOT" && ok=1; fi
+  if [ "$ok" = 1 ] && [ ! -e "$ROOT" ]; then echo "フォルダをゴミ箱に入れました。"
+  else echo "注意: ゴミ箱に移せませんでした。フォルダを手でゴミ箱に入れてください: $ROOT" >&2; fi
+}
+
 steam_cmd() {
   if command -v steam >/dev/null 2>&1; then echo steam
   elif command -v flatpak >/dev/null 2>&1 && flatpak info com.valvesoftware.Steam >/dev/null 2>&1; then echo "flatpak run com.valvesoftware.Steam"
@@ -241,6 +304,7 @@ launch_fallback() {
 
 dry_run() {
   echo "[ドライラン] 起動も mod の同期もしません"
+  if [ "$INSTALLED" = 0 ]; then echo "導入: まだ（実際の起動では、先に $GAME へ 2 ファイルを置きます）"; fi
   if build_direct_command; then
     echo "方式: Proton 直接実行"
     echo "Proton: $PROTON（$PROTON_WHY）"
@@ -258,13 +322,7 @@ case "${1:-}" in
   install)
     find_game || die "ROUNDS のインストール先が見つかりません"
     echo "ROUNDS のフォルダ: $GAME"
-    for f in winhttp.dll doorstop_config.ini; do
-      if [ -f "$GAME/$f" ] && ! same_file "$GAME_FILES/$f" "$GAME/$f"; then
-        bak="$GAME/$f.bak_$(date +%Y%m%d%H%M%S)"
-        mv "$GAME/$f" "$bak"; echo "既存の $f を $bak に退避しました"
-      fi
-      cp "$GAME_FILES/$f" "$GAME/$f"
-    done
+    install_files
     echo
     echo "導入しました。bash play.sh で mod 入り ROUNDS が起動します。"
     echo "(Steam から普通に起動した場合は今まで通り mod なしです。Steam 側の設定は要りません)"
@@ -273,7 +331,7 @@ case "${1:-}" in
   play)
     [ -f "$PRELOADER" ] || die "BepInEx が見つかりません: $PRELOADER"
     find_game || die "ROUNDS のインストール先が見つかりません"
-    same_file "$GAME_FILES/winhttp.dll" "$GAME/winhttp.dll" || die "先に install.sh を実行してください"
+    if check_installed; then INSTALLED=1; else INSTALLED=0; fi
     APPLAUNCH=(-applaunch "$APPID" --doorstop-enable true --doorstop-target "$(win_path "$PRELOADER")")
     case "${2:-}" in
       "") ;;
@@ -281,17 +339,20 @@ case "${1:-}" in
       *) die "play で使えるオプションは --dry-run だけです: $2";;
     esac
     if running ROUNDS.exe; then die "ROUNDS がすでに起動しています。終了してからもう一度実行してください"; fi
+    if [ "$INSTALLED" = 0 ]; then
+      echo "初回の導入をします。ROUNDS のフォルダ: $GAME"
+      install_files
+    fi
     if [ -f "$ROOT/tools/sync_modules.sh" ]; then bash "$ROOT/tools/sync_modules.sh" "$ROOT" || die "追加 mod の同期に失敗しました"; fi
     if build_direct_command && ensure_steam; then launch_direct; else launch_fallback; fi
     ;;
   uninstall)
     find_game || die "ROUNDS のインストール先が見つかりません"
-    for f in winhttp.dll doorstop_config.ini; do
-      if same_file "$GAME_FILES/$f" "$GAME/$f"; then rm "$GAME/$f"; echo "$f を削除しました"
-      elif [ -f "$GAME/$f" ]; then echo "$f はこのパッケージ以外のものなので残しました"; fi
-    done
-    echo "ゲームフォルダから取り除きました。このフォルダごと削除すれば完全に消えます。"
+    if running ROUNDS.exe; then die "ROUNDS が起動しています。終了してからもう一度実行してください"; fi
+    remove_files
+    echo "ゲームフォルダの片付けが終わりました。"
     echo "(以前の版の案内で Steam の起動オプションに WINEDLLOVERRIDES=... を貼った場合は、それも消してください)"
+    offer_trash
     ;;
   *)
     echo "使い方: bash $0 install|play [--dry-run]|uninstall"; exit 1;;

@@ -28,6 +28,10 @@ sleep 3
 FAKE_PGREP = """#!/bin/bash
 grep -qx -- "${@: -1}" "$HOME/running" 2>/dev/null
 """
+# 本物のゴミ箱は使わず、$HOME/trash へ移す
+FAKE_GIO = """#!/bin/bash
+[ "$1" = trash ] && [ ! -f "$HOME/trash_broken" ] && mkdir -p "$HOME/trash" && mv "$2" "$HOME/trash/"
+"""
 FAKE_STEAM = """#!/bin/bash
 printf '%s\\n' "$*" >> "$HOME/steam_calls"
 if [ "$1" = -silent ] && [ ! -f "$HOME/steam_broken" ]; then printf 'steam\\nsteamwebhelper\\n' >> "$HOME/running"; fi
@@ -77,6 +81,7 @@ class Base(unittest.TestCase):
         self.bin = os.path.join(self.tmp, "bin")
         write(os.path.join(self.bin, "pgrep"), FAKE_PGREP, 0o755)
         write(os.path.join(self.bin, "steam"), FAKE_STEAM, 0o755)
+        write(os.path.join(self.bin, "gio"), FAKE_GIO, 0o755)
         self.set_running("steam", "steamwebhelper")
 
     # --- 部品 ---
@@ -109,11 +114,11 @@ class Base(unittest.TestCase):
               '"InstallConfigStore"\n{\n"Software"\n{\n"valve"\n{\n"%s"\n{\n"Note"\t"a \\"b\\" { c"\n'
               '"%s"\n{\n"name"\t"decoy"\n}\n"CompatToolMapping"\n{\n%s}\n}\n}\n}\n}\n' % (steam_key, APPID, body))
 
-    def run_sh(self, script, *args, **env):
+    def run_sh(self, script, *args, stdin="", **env):
         e = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "LC_ALL": "C.UTF-8",
              "RWFP_STEAM_TIMEOUT": "2", "RWFP_STEAM_SETTLE": "0", "RWFP_LAUNCH_CHECK": "1", **env}
         return subprocess.run(["bash", os.path.join(self.pack, script), *args],
-                              env=e, capture_output=True, text=True, timeout=60)
+                              env=e, input=stdin, capture_output=True, text=True, timeout=60)
 
     def dry(self):
         r = self.run_sh("play.sh", "--dry-run")
@@ -269,6 +274,148 @@ class DirectLaunchTest(Base):
                 self.assertNotIn("%command%", r.stdout)
                 self.assertNotIn("起動オプション", r.stdout)
         self.assertEqual((read(local), read(conf)), before)
+
+
+class AutoInstallTest(Base):
+    FILES = ("winhttp.dll", "doorstop_config.ini")
+
+    def setUp(self):
+        super().setUp()
+        self.proton("Proton 9.0")
+        for f in self.FILES:
+            os.remove(os.path.join(self.game, f))
+
+    def assertInstalled(self):
+        for f in self.FILES:
+            with open(os.path.join(PACK, "game_files", f), "rb") as a, open(os.path.join(self.game, f), "rb") as b:
+                self.assertEqual(a.read(), b.read(), f)
+
+    def assertNothingDone(self, before):
+        self.assertEqual(sorted(os.listdir(self.game)), before)
+        self.assertFalse(os.path.exists(os.path.join(self.pack, "synced")))
+        self.assertFalse(os.path.exists(self.h("proton_args")))
+
+    def test_first_play_installs_and_launches(self):
+        r = self.run_sh("play.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("初回の導入", r.stdout)
+        self.assertInstalled()
+        self.wait_for(self.h("proton_args"))
+        self.assertNotIn("初回の導入", self.run_sh("play.sh").stdout)
+
+    def test_foreign_file_is_not_replaced(self):
+        for f in self.FILES:
+            path = os.path.join(self.game, f)
+            write(path, "other loader")
+            with self.subTest(f):
+                before = sorted(os.listdir(self.game))
+                for args in ((), ("--dry-run",)):
+                    r = self.run_sh("play.sh", *args)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn(f"違う {f}", r.stderr)
+                    self.assertIn("install.sh", r.stderr)
+                self.assertEqual(read(path), "other loader")
+                self.assertNothingDone(before)
+            os.remove(path)
+
+    def test_matching_winhttp_with_foreign_ini_is_not_replaced(self):
+        # 手動 BepInExPack のように winhttp.dll だけ同一で ini が違う場合も止まる
+        shutil.copyfile(os.path.join(PACK, "game_files", "winhttp.dll"),
+                        os.path.join(self.game, "winhttp.dll"))
+        write(os.path.join(self.game, "doorstop_config.ini"), "other loader")
+        before = sorted(os.listdir(self.game))
+        for args in ((), ("--dry-run",)):
+            r = self.run_sh("play.sh", *args)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("違う doorstop_config.ini", r.stderr)
+            self.assertIn("install.sh", r.stderr)
+        self.assertEqual(read(os.path.join(self.game, "doorstop_config.ini")), "other loader")
+        self.assertNothingDone(before)
+
+    def test_matching_winhttp_with_missing_ini_installs_ini(self):
+        shutil.copyfile(os.path.join(PACK, "game_files", "winhttp.dll"),
+                        os.path.join(self.game, "winhttp.dll"))
+        r = self.run_sh("play.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("初回の導入", r.stdout)
+        self.assertInstalled()
+        self.wait_for(self.h("proton_args"))
+        self.assertNotIn("初回の導入", self.run_sh("play.sh").stdout)
+
+    def test_install_replaces_foreign_file_with_backup(self):
+        write(os.path.join(self.game, "winhttp.dll"), "other loader")
+        r = self.run_sh("install.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertInstalled()
+        baks = [f for f in os.listdir(self.game) if f.startswith("winhttp.dll.bak_")]
+        self.assertEqual([read(os.path.join(self.game, f)) for f in baks], ["other loader"])
+
+    def test_dry_run_does_not_install(self):
+        before = sorted(os.listdir(self.game))
+        self.assertIn("まだ", self.field(self.dry(), "導入"))
+        self.assertNothingDone(before)
+
+    def test_not_installed_while_game_is_running(self):
+        self.set_running("steam", "ROUNDS.exe")
+        before = sorted(os.listdir(self.game))
+        self.assertEqual(self.run_sh("play.sh").returncode, 1)
+        self.assertNothingDone(before)
+
+
+class UninstallTest(Base):
+    def uninstall(self, stdin="", code=0):
+        r = self.run_sh("uninstall.sh", stdin=stdin)
+        self.assertEqual(r.returncode, code, r.stderr)
+        return r
+
+    def test_removes_files_and_keeps_pack_by_default(self):
+        for answer in ("", "\n", "n\n"):
+            with self.subTest(answer):
+                self.assertIn("フォルダは残しました", self.uninstall(answer).stdout)
+                self.assertEqual(os.listdir(self.game), ["ROUNDS.exe"])
+                self.assertTrue(os.path.isdir(self.pack))
+
+    def test_yes_moves_pack_to_trash(self):
+        self.assertIn("ゴミ箱に入れました", self.uninstall("y\n").stdout)
+        self.assertFalse(os.path.exists(self.pack))
+        self.assertTrue(os.path.exists(os.path.join(self.h("trash"), "pack/scripts/rwf.sh")))
+        self.assertEqual(os.listdir(self.game), ["ROUNDS.exe"])
+
+    def test_trash_failure_keeps_pack(self):
+        write(self.h("trash_broken"))
+        self.assertIn("手でゴミ箱に", self.uninstall("y\n").stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.pack, "scripts/rwf.sh")))
+
+    def test_restores_newest_backup(self):
+        dll = os.path.join(self.game, "winhttp.dll")
+        write(dll + ".bak_20260101000000", "old")
+        write(dll + ".bak_20260201000000", "new")
+        r = self.uninstall()
+        self.assertEqual(read(dll), "new")
+        self.assertEqual(sorted(os.listdir(self.game)), ["ROUNDS.exe", "winhttp.dll", "winhttp.dll.bak_20260101000000"])
+        self.assertIn("退避ファイルが残っています", r.stdout)
+
+    def test_install_then_uninstall_is_a_round_trip(self):
+        for f in ("winhttp.dll", "doorstop_config.ini"):
+            write(os.path.join(self.game, f), "other " + f)
+        self.assertEqual(self.run_sh("install.sh").returncode, 0)
+        self.uninstall()
+        self.assertEqual(sorted(os.listdir(self.game)), ["ROUNDS.exe", "doorstop_config.ini", "winhttp.dll"])
+        for f in ("winhttp.dll", "doorstop_config.ini"):
+            self.assertEqual(read(os.path.join(self.game, f)), "other " + f)
+
+    def test_foreign_file_is_kept(self):
+        dll = os.path.join(self.game, "winhttp.dll")
+        write(dll, "other loader")
+        write(dll + ".bak_20260101000000", "old")
+        self.uninstall()
+        self.assertEqual((read(dll), read(dll + ".bak_20260101000000")), ("other loader", "old"))
+
+    def test_refuses_while_game_is_running(self):
+        self.set_running("steam", "ROUNDS.exe")
+        self.assertIn("起動しています", self.uninstall("y\n", code=1).stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.game, "winhttp.dll")))
+        self.assertTrue(os.path.isdir(self.pack))
 
 
 class FallbackTest(Base):

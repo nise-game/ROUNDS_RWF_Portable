@@ -419,3 +419,37 @@ Steam: 起動中
 3. Steamworks の初期化とオンライン対戦。Steam のオーバーレイ（Shift+Tab、フレンド招待）は、Steam 経由でない起動では出ない可能性がある。
 4. Steam を終了した状態からの起動。Steam の準備は「画面のプロセスが出てから 10 秒」で判断しており、ログインの完了は見ていない。足りなければ `RWFP_STEAM_SETTLE=30 bash play.sh` のように延ばせる。
 5. Steam Linux Runtime（Steam が Proton を動かすときに使うコンテナ）は使わず、ホスト上で直接実行する。ディストリビューションによってはライブラリ不足で起動しない可能性がある。そのときは `BepInEx/proton_launch.log` を見る。
+
+## play での自動導入（2026-12-24）
+
+`play` が、未導入のときだけ `install` と同じ 2 ファイルを置いてから起動するようにした。`tests/test_launch.py` に 5 件を追加し、WSL の Ubuntu で 23 件すべて成功（`tests/test_tools.py` の 9 件も成功）。
+
+- 未導入: 導入してから起動する。2 回目は導入しない。
+- 中身の違う `winhttp.dll` / `doorstop_config.ini` がある: 置き換えず、同期も起動もせずに止まる。`install` なら退避してから置き換える。
+- `--dry-run` のときと、ROUNDS が起動中のとき: 導入しない。
+
+Windows の `rwf.ps1` は、偽の Steam フォルダと偽の `steam.exe` を使って、導入・再起動・競合・置き換え・削除を手動で確認した。実機の ROUNDS では、Windows / Linux とも未確認。
+
+## uninstall の改良（2026-12-24）
+
+`uninstall` が、退避した元のファイルを戻し、確認のうえパックのフォルダをゴミ箱へ移すようにした。`tests/test_launch.py` に 7 件を追加し、WSL の Ubuntu で 30 件すべて成功（`tests/test_tools.py` の 9 件も成功）。ゴミ箱は偽の `gio` で代用している。
+
+- 2 ファイルを消し、一番新しい退避ファイルを戻す。古い退避ファイルは残して知らせる。
+- ほかの mod ローダーのファイルは消さず、退避ファイルにも触らない。
+- `y` と答えたときだけフォルダをゴミ箱へ移す。移せないときはフォルダを残して案内する。
+- ROUNDS が起動中なら何もしない。
+
+Windows は、偽の Steam フォルダと `uninstall.bat` で、復元・「残す」・本物のゴミ箱への移動を手動で確認した。Linux の本物のゴミ箱（`gio trash`）は未確認。
+
+## レビュー指摘の修正（2026-12-26）
+
+導入判定が `winhttp.dll` の一致だけで決まっていたため、手動 BepInExPack のように
+`winhttp.dll` が同一で `doorstop_config.ini` だけ違う環境では競合検知を素通りし、
+`uninstall` で既存の `winhttp.dll` を消してしまう問題があった。2 ファイルとも
+一致したときだけ導入済みとし、片方だけ欠けていれば不足分を配置するよう、
+`rwf.sh` / `rwf.ps1` の両方を直した。あわせて Windows の `play` にも
+ROUNDS 起動中チェックを追加した（Linux 版・uninstall と同じ挙動）。
+
+`tests/test_launch.py` に 2 件を追加し、32 件すべて成功
+（`tests/test_tools.py` の 9 件も成功）。Windows の `rwf.ps1` は静的確認のみで、
+実機の ROUNDS では未確認。

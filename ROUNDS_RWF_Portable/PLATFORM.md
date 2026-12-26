@@ -7,7 +7,7 @@ install / play / uninstall の使い方は README_ja.txt を参照してくだ�
 
 ```
 RWF Portable/
-├─ play.bat / play.sh ……… 起動。起動前に tools/sync_modules.* を自動で実行
+├─ play.bat / play.sh ……… 起動（未導入なら導入も行う）。起動前に tools/sync_modules.* を自動で実行
 ├─ profile.txt …………… 有効にする追加 mod の一覧（1 行 1 モジュール名）
 ├─ modules/ ………………… 追加 mod の保管庫（ここに置いただけでは無効）
 │   └─ <作者>-<名前>/
@@ -73,7 +73,7 @@ Windows と同じく、**`play.sh` から起動したときだけ mod 入り、S
 - Steam が Flatpak / Snap 版
 - Steam を起動できない
 
-`bash play.sh --dry-run` は、選んだ Proton と実行するコマンドを表示するだけで、起動も同期もしません。
+`bash play.sh --dry-run` は、選んだ Proton と実行するコマンドを表示するだけで、起動も導入も同期もしません。
 
 ## 全員が同じ構成か確かめる（プロファイルハッシュ）
 

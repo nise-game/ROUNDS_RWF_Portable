@@ -12,8 +12,8 @@ mod 本体と設定はすべてこのフォルダの中にあり、ゲームフ�
 ■ 使い方（Windows）
 1. このフォルダを好きな場所に置く
    （英数字だけのパスがおすすめ。例: C:\Games\ROUNDS_RWF_Portable）
-2. install.bat を実行（最初の1回だけ）
-3. play.bat で mod 入り ROUNDS が起動
+2. play.bat で mod 入り ROUNDS が起動
+   （初回は、ゲームフォルダに小さなファイルを2つ置く導入も自動で行います）
    Steam から普通に起動すると、今まで通り mod なしで遊べます。
 
 - Steam の ROUNDS → プロパティ → ベータ は「なし」（現行版）にしてください。
@@ -28,14 +28,14 @@ mod 本体と設定はすべてこのフォルダの中にあり、ゲームフ�
     ✗ （mod の名前）  … その mod が足りない
   ✗ の人がいたら、その人に起動し直してもらってください。
   ホストは ESC メニューの KICK MENU から追い出すこともできます。
-- フォルダを別の場所に移しても、install.bat をやり直す必要はありません。
+- フォルダを別の場所に移しても、導入をやり直す必要はありません。
 
 
 ■ 使い方（Linux / Steam Deck・Proton）
 1. このフォルダを好きな場所に置く（例: ~/Games/ROUNDS_RWF_Portable）
    スペースや日本語を含まないパスにしてください。
-2. ターミナルで  bash install.sh  を実行
-3. bash play.sh  で mod 入り ROUNDS が起動
+2. ターミナルで  bash play.sh  を実行すると、mod 入り ROUNDS が起動
+   （初回は、ゲームフォルダに小さなファイルを2つ置く導入も自動で行います）
    Steam から普通に起動すると、今まで通り mod なしで遊べます。
 - Steam の起動オプションの設定は要りません。
   以前の版の案内で WINEDLLOVERRIDES=... を貼った人は、消してください
@@ -46,8 +46,14 @@ mod 本体と設定はすべてこのフォルダの中にあり、ゲームフ�
 
 
 ■ やめるとき
-Windows: uninstall.bat を実行して、このフォルダを削除するだけです。
-Linux:   bash uninstall.sh を実行して、Steam の起動オプションも消してください。
+ROUNDS を終了してから、Windows は uninstall.bat、Linux は bash uninstall.sh を実行してください。
+1. ゲームフォルダに置いた2つのファイルを消します
+   （install が退避した元のファイルがあれば戻します。ほかの mod ローダーのファイルは消しません）
+2. 「このパックのフォルダもゴミ箱に入れますか？」と聞かれます。
+   y と答えると、追加した mod や設定も含めてフォルダごとゴミ箱に入ります。
+   それ以外ならフォルダは残ります。
+ゴミ箱に移せなかったときは、フォルダを手でゴミ箱に入れてください。
+Linux で以前の版の案内どおり Steam の起動オプションを設定した人は、それも消してください。
 
 
 ■ 入っているもの
@@ -114,10 +120,13 @@ RoundsJPSettings を作り直すとき（作った人向け）:
 
 
 ■ 仕組み
-install.bat は、ゲームフォルダに次の2つのファイルを置きます。
+play.bat は、まだ導入していなければゲームフォルダに次の2つのファイルを置きます。
   winhttp.dll           （mod ローダーの入口）
   doorstop_config.ini   （普段は無効 enabled=false）
-play.bat は Steam 経由で ROUNDS を起動します。そのとき
+違う内容の同名ファイル（ほかの mod ローダーのものなど）があるときは、置き換えずに止まります。
+置き換えてよければ install.bat（Linux は bash install.sh）を実行してください。元のファイルは
+.bak_日時 を付けて残します。
+続けて play.bat は Steam 経由で ROUNDS を起動します。そのとき
 「--doorstop-enable true --doorstop-target <このフォルダ>\BepInEx\core\BepInEx.Preloader.dll」
 を渡すので、その起動のときだけ mod が読み込まれます（r2modman と同じ方法です）。
 mod の設定ファイルやログは、このフォルダの BepInEx\ の中に作られます。
@@ -130,7 +139,7 @@ BepInEx\config\BepInEx.cfg の HideManagerGameObject は true にしてありま
 ■ うまくいかないとき
 まず BepInEx\LogOutput.log を見てください（起動するたびに作り直されます）。
 - mod が効かない（MOD ボタンが出ない）
-  → install.bat を実行したか、パスに日本語やスペースが含まれていないか確認してください。
+  → play.bat から起動したか、パスに日本語やスペースが含まれていないか確認してください。
 - メニューで文字が出ない・操作できない
   → Steam のベータが「なし」になっているか、BepInEx.cfg の HideManagerGameObject が true か確認してください。
 - ゲームのアップデートで動かなくなった
