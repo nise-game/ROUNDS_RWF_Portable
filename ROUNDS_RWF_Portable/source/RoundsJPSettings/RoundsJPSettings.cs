@@ -1135,6 +1135,7 @@ namespace RoundsJPSettings
                     cell.rule = r;
                     cell.valueText = MakeText(teamGridGo.transform, "",
                         new Vector2(colX + btnW + 2f, y), new Vector2(colWidth - btnW * 2f - 4f, 38f), 26f, TextAlignmentOptions.Center, latin);
+                    Shrink(cell.valueText, 26f);
                     cell.buttons = MakeGroup(teamGridGo.transform, "CellBtns");
                     MakeSizedButton(cell.buttons.transform, "<", new Vector2(colX + 2f, y), new Vector2(btnW, 36f), 24f, latin,
                         delegate { ChangeTeamRule(c, r, -1); });
@@ -1931,6 +1932,7 @@ namespace RoundsJPSettings
         private static readonly Dictionary<int, LineRenderer> lines = new Dictionary<int, LineRenderer>();
         private static readonly RaycastHit2D[] hitCache = new RaycastHit2D[64];
         private static readonly List<Vector3> points = new List<Vector3>();
+        private static readonly HashSet<int> active = new HashSet<int>();
         private static readonly Dictionary<int, Color> lineColors = new Dictionary<int, Color>();
         private static Material lineMaterial;
         private static bool failed = false;
@@ -1953,13 +1955,14 @@ namespace RoundsJPSettings
 
         private static void UpdateLines()
         {
-            HashSet<int> active = new HashSet<int>();
+            active.Clear();
             bool battle = GameManager.instance != null && GameManager.instance.isPlaying && GameManager.instance.battleOngoing;
             if (battle && PlayerManager.instance != null && PlayerManager.instance.players != null)
             {
                 foreach (Player player in PlayerManager.instance.players)
                 {
-                    if (player == null || player.data == null || !player.IsLocal) continue;
+                    if (player == null || player.data == null || player.data.view == null || !player.IsLocal) continue;
+                    if (player.data.input != null && player.data.input.controlledElseWhere) continue; // サンドボックスのAI
                     if (!player.data.isPlaying || player.data.dead) continue;
                     if (TeamRules.ForPlayer(player.PlayerID, TeamRules.Trajectory) == 0) continue;
                     if (Draw(player)) active.Add(player.PlayerID);
@@ -2030,7 +2033,8 @@ namespace RoundsJPSettings
             if (gun.destroyBulletAfter > 0f) seconds = Mathf.Min(seconds, gun.destroyBulletAfter);
             int reflectsLeft = Mathf.Clamp(gun.reflects, 0, MaxReflects);
 
-            Vector3 pos = player.transform.position + dir * 0.55f;
+            // 実弾と同じく自機中心から計算する (壁際で開始点が壁の中に入らないように)
+            Vector3 pos = player.transform.position;
             pos.z = LineZ;
             points.Clear();
             points.Add(pos);
@@ -2044,7 +2048,7 @@ namespace RoundsJPSettings
                 if ((velocity.magnitude > 2f || move.allowStop) && velocity.magnitude > gun.dragMinSpeed)
                 {
                     float dragStep = Mathf.Min(StepSeconds, 0.02f) * simSpeed;
-                    velocity -= velocity * Mathf.Clamp(gun.drag * dragStep, 0f, 1f);
+                    velocity -= velocity * Mathf.Clamp(Mathf.Clamp(gun.drag, 0f, 45f) * dragStep, 0f, 1f);
                 }
                 Vector3 next = pos + velocity * StepSeconds * simSpeed;
                 next.z = LineZ;
@@ -2060,7 +2064,7 @@ namespace RoundsJPSettings
                     reflectsLeft--;
                     velocity = Vector2.Reflect(velocity, hit.normal) * gun.speedMOnBounce;
                     velocity.z = 0f;
-                    pos = hitPoint + velocity.normalized * 0.05f;
+                    pos = hitPoint + (Vector3)hit.normal * 0.02f + velocity.normalized * 0.05f;
                     pos.z = LineZ;
                     continue;
                 }
@@ -2068,6 +2072,9 @@ namespace RoundsJPSettings
                 points.Add(pos);
             }
             if (points.Count < 2) return false;
+            // 見た目だけ先頭を少し進める (最初の線分が短いときはそのまま)
+            Vector3 first = points[1] - points[0];
+            if (first.magnitude > 0.55f) points[0] = points[0] + first.normalized * 0.55f;
 
             LineRenderer line = LineFor(player.PlayerID);
             if (line == null) return false;

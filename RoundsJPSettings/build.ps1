@@ -25,7 +25,7 @@ $refs = @(
 $out = Join-Path $here 'bin\RoundsJPSettings.dll'
 New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$args = @('/nologo', '/codepage:65001', '/target:library', '/optimize+', '/nostdlib+', '/noconfig', "/out:$out") + ($refs | ForEach-Object { "/reference:$_" }) + @((Join-Path $here 'src\*.cs'))
+$args = @('/nologo', '/codepage:65001', '/target:library', '/optimize+', '/nostdlib+', '/noconfig', "/out:$out") + ($refs | ForEach-Object { "/reference:$_" }) + @((Join-Path $portable 'source\RoundsJPSettings\*.cs'))
 & $csc @args
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
